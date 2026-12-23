@@ -4,9 +4,17 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
+
+#include "walk.hpp"
 
 namespace concrete {
 namespace {
+
+struct Visit {
+  Space space;
+  std::size_t taken;
+};
 
 constexpr std::array moodNames{"quiet",  "melancholic", "vast",
                                "sacred", "uneasy",      "violent"};
@@ -255,6 +263,10 @@ header { margin-bottom: 2rem; }
 .legend i { display: inline-block; width: 0.8em; height: 0.8em; margin-right: 0.5em; }
 .space { display: grid; grid-template-columns: 17rem 1fr; gap: 2rem;
   padding: 2rem 0; border-top: 0.0625rem solid oklch(0.3 0.005 250); }
+@media (max-width: 46rem) {
+  body { padding: 1.25rem; }
+  .space { grid-template-columns: 1fr; }
+}
 .drawings { display: flex; flex-wrap: wrap; gap: 2rem; align-items: flex-end; }
 dl { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 1rem;
   font-size: 0.875rem; }
@@ -308,18 +320,24 @@ std::string legend() {
 
 }  // namespace
 
-std::string drawDream(std::uint64_t seed, const std::vector<Visit>& visits) {
+std::string drawDream(std::uint64_t seed, int count) {
   const std::string title = "Dream " + std::to_string(seed);
-  std::string out = "<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\"><title>" +
-                    title + "</title><style>" + style + "</style><header><h1>" + title +
-                    "</h1>" + legend() + "</header>";
-  for (std::size_t i = 0; i < visits.size(); ++i) {
-    const Space& s = visits[i].space;
+  std::string out =
+      "<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\">"
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>" +
+      title + "</title><style>" + style + "</style><header><h1>" + title + "</h1>" +
+      legend() + "</header>";
+  Node node = beginDream({seed});
+  for (int i = 0; i < count; ++i) {
+    Space space = generate(node);
+    const auto exit = wanderingExit({seed}, i, space);
+    node = follow(space, exit);
+    const Visit visit{std::move(space), exit};
+    const Space& s = visit.space;
     out += "<section class=\"space\"><div><h2>" + std::to_string(i + 1) + ". " +
-           nameOf(moodNames, s.journey.mood) + "</h2>" + describe(visits[i]) +
-           "</div><div class=\"drawings\">" + figure("plan", draw(visits[i], plan)) +
-           figure("section, looking west", draw(visits[i], section)) +
-           "</div></section>\n";
+           nameOf(moodNames, s.journey.mood) + "</h2>" + describe(visit) +
+           "</div><div class=\"drawings\">" + figure("plan", draw(visit, plan)) +
+           figure("section, looking west", draw(visit, section)) + "</div></section>\n";
   }
   return out + "</html>\n";
 }

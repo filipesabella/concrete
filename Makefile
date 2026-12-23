@@ -50,3 +50,20 @@ clean:
 	rm -rf build
 
 -include $(shell find build -name '*.d' 2>/dev/null)
+
+# Zig supplies the C++ standard library for wasm32-wasi.
+ZIG ?= $(or $(wildcard web/.tools/ziglang/zig),zig)
+WEB_EXPORTS := begin takeExit crossStair stairDepth scene waypoints plans
+.PHONY: web web-test
+build/dream.wasm: $(wildcard generator/*.hpp generator/*.cpp preview/draw.*pp) web/bridge.cpp Makefile
+	@mkdir -p build
+	ZIG_GLOBAL_CACHE_DIR=$(CURDIR)/build/zig-cache $(ZIG) c++ -target wasm32-wasi \
+		-mexec-model=reactor -std=c++20 -O3 -s -fno-exceptions -fno-rtti \
+		-Igenerator -Ipreview $(filter %.cpp,$^) \
+		$(foreach symbol,$(WEB_EXPORTS),-Wl,--export=$(symbol)) -o $@
+
+web: build/dream.wasm
+	cd web && npm run build
+
+web-test: web build/preview-dream
+	cd web && npm test

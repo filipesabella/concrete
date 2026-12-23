@@ -1,0 +1,67 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { browserWalk } from '../browser.mjs'
+
+test('offline walk, menus, sharing, rain and stair views', async (t) => {
+  const { page, open, close, errors } = await browserWalk()
+  t.after(close)
+  await page.setViewportSize({ width: 480, height: 270 })
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (url) => (window.copied = url) },
+    })
+  })
+  page.on('request', (request) => {
+    if (/^https?:/.test(request.url())) errors.push('Unexpected request ' + request.url())
+  })
+  await open({ seed: 42 })
+  const header = page.locator('header button')
+  assert.deepEqual(await header.allTextContents(), ['Share'])
+  await page.click('#edit')
+  await page.fill('#room', '33')
+  await page.press('#room', 'Enter')
+  await page.waitForSelector('canvas[data-room="33"]')
+  await page.click('#enter')
+  await page.waitForSelector('main', { state: 'hidden' })
+  await page.keyboard.down('w')
+  await page.mouse.move(160, 160)
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  )
+  await page.keyboard.up('w')
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('main')
+  assert.equal(await page.textContent('#enter span'), 'Resume')
+  assert.deepEqual(await header.allTextContents(), ['Share'])
+  await page.click('#share')
+  const link = new URL(await page.evaluate(() => window.copied))
+  assert.equal(link.search, '')
+  assert.equal(link.hash, '#s42r33')
+  assert.equal(await page.textContent('#share span'), 'Copied')
+  await open({ seed: 42, room: 4, via: '2.1' })
+  await page.click('#share')
+  const detour = await page.evaluate(() => window.copied)
+  assert.equal(new URL(detour).hash, '#s42r4v2.1')
+  await page.goto(link.href)
+  await page.waitForSelector('canvas[data-room="33"]')
+  // Only the fragment changes when following another link in the same tab.
+  await page.goto(detour)
+  await page.waitForSelector('canvas[data-room="4"]')
+  await page.click('#share')
+  assert.equal(await page.evaluate(() => window.copied), detour)
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async () => {
+      throw Error('Clipboard blocked')
+    }
+  })
+  await page.click('#share')
+  assert.equal(await page.inputValue('#room-link'), detour)
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('#share-dialog', { state: 'hidden' })
+  await open({ seed: 42, room: 10, view: 5 })
+  assert.equal(await page.locator('canvas').getAttribute('data-views'), '6')
+  await open({ seed: 42, room: 7, view: 1 })
+  await open({ seed: 42, room: 3, via: 2, view: 1 })
+  assert.equal(await page.locator('canvas').getAttribute('data-room'), '3')
+  assert.deepEqual(errors, [])
+})

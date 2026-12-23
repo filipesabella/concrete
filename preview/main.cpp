@@ -5,7 +5,6 @@
 #include <optional>
 
 #include "draw.hpp"
-#include "walk.hpp"
 
 using namespace concrete;
 
@@ -19,18 +18,6 @@ std::optional<T> parsed(const char* text) {
   return error == std::errc{} && stopped == end ? std::optional{value} : std::nullopt;
 }
 
-std::vector<Visit> walk(Seed seed, int count) {
-  std::vector<Visit> visits;
-  Node node = beginDream(seed);
-  for (int i = 0; i < count; ++i) {
-    const Space space = generate(node);
-    const std::size_t exit = wanderingExit(seed, i, space);
-    node = follow(space, exit);
-    visits.push_back({space, exit});
-  }
-  return visits;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -41,7 +28,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::ofstream file(argv[3], std::ios::trunc);
-  file << drawDream(*seed, walk({*seed}, *count));
+  file << drawDream(*seed, *count);
   file.close();
   if (!file) {
     std::fprintf(stderr, "could not write %s\n", argv[3]);

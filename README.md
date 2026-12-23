@@ -3,14 +3,75 @@
 An endless, generated dream of concrete spaces, walked in first person.
 
 - `generator/`: plain C++20 with no engine dependency. Unreal compiles it directly.
-- `unreal/`: the walk itself, an Unreal 5.9 C++ project.
+- `web/`: the walk in TypeScript and Three.js with the C++ generator in WebAssembly.
+- `unreal/`: the original walk, an Unreal 5.9 C++ project.
 - `unreal/Art/`: concrete scans, shaders, and the script that turns them into materials.
 - `preview/`: draws a walk through a dream as plans and sections, in one HTML file.
 - `tests/`: walks thousands of spaces and checks the rules that must always hold.
 
+## Walk in a browser
+
+[Enter Concrete](https://filipesabella.github.io/concrete/) in a browser with WebGL 2
+and WebAssembly. The walk starts at the entrance of dream 42. Select the seed and room
+to jump to another entrance. To walk offline, open the self-contained file
+`build/concrete.html` after building from source.
+
+Click **Enter dream**. Walk with WASD or the arrows, look with the mouse, hold Shift to
+run at 4 m/s, and press Escape to pause. Drag to look if mouse capture is unavailable.
+On touchscreens, drag on the left to walk and on the right to look.
+
+Select **Share** in the pause menu to copy a link to the current room's entrance.
+The link includes any detours you took. Offline links put the route after `#`
+because some desktop launchers strip the query from local file URLs.
+For example, `concrete.html#s42r4v2.1` opens seed 42, room 4 via exits 2 and 1.
+Someone with a copy elsewhere can append the same fragment to their file address.
+Older links with `?seed=` still work when pasted into the browser address bar.
+
+To build from source, use Node 24, npm and Zig 0.14.1. Zig supplies the C++ compiler
+and WASI libraries. If `zig` is already on your path you can skip the first command.
+You can also pass `ZIG=/path/to/zig` to make.
+
+```sh
+uv pip install --target web/.tools ziglang==0.14.1
+npm ci --prefix web
+make web
+xdg-open build/concrete.html
+```
+
+The build embeds the generator, shaders and twelve concrete scans at up to 2048 pixels
+wide. It reads the scans directly from `unreal/Art`, so it needs no Unreal installation.
+
+On entering a room, WebGL computes soft shadows and one diffuse bounce from the
+indoor lights, or sky visibility outdoors. Pools and puddles share a mirrored view.
+The materials use the same world coordinates and noise as the Unreal shaders.
+Lighting and exposure approximate the original and can differ, especially in
+stairwells and near bright openings.
+
+Append options to the file address to reproduce a walk or inspect a view.
+
+- `?seed=42&room=33` starts in the rain. Seeds are unsigned 64-bit integers.
+  Direct jumps accept rooms 1–1000. Walking can continue past that range.
+- `?seed=42&room=3&via=2` enters room 3 through the second exit from room 2.
+  Earlier rooms follow the usual route. An unavailable exit uses the default route.
+- `?seed=42&room=4&via=2.1` continues from that room through its first exit.
+- `?seed=42&autopilot=24&climb` follows the route for 24 crossings, including
+  platforms. Omit `&climb` for the direct route.
+- `?seed=42&room=10&view=5` shows a fixed view from the stair.
+
+For automated checks and shots, use Playwright's Chromium or set `CHROME` to an
+existing Chromium executable. The plan comparison also uses the native C++ build.
+
+```sh
+(cd web && npx playwright install chromium)  # if needed
+make web-test
+npm --prefix web run shots -- 42 1,4,6,13   # writes build/shots/room-NN-V.png
+```
+
+## Native builds
+
 ```sh
 make test
-make preview SEED=7 COUNT=20    # writes build/dream-7.html
+make preview SEED=7 COUNT=20    # writes plans and sections to build/dream-7.html
 make walk SEED=42 ROOM=6        # builds and walks; ROOM counts as in the preview
 make assets                     # after a change in unreal/Art; ONLY=M_Water for just one
 ```
