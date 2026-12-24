@@ -44,7 +44,8 @@ function faces(blocks: Block[], bounds: Box) {
 export function bakeLight(
   gl: T.WebGLRenderer,
   world: Scene,
-  lights: (T.RectAreaLight | T.PointLight)[]
+  lights: (T.RectAreaLight | T.PointLight)[],
+  { shadedSkylight, shadedWindow }: { shadedSkylight: boolean; shadedWindow: boolean }
 ) {
   const { space, bounds } = world
   const concrete = space.solid.filter((b) => b.finish === finish.concrete)
@@ -53,12 +54,31 @@ export function bakeLight(
   // Bound ray work in crowded rooms as intersection cost grows with the box count.
   const budget = 160000 * Math.min(1, 90 / concrete.length)
   const spacing = Math.max(9, Math.sqrt(area / budget))
+  // Floor slabs and columns meet on a 45 cm grid. Put equal numbers of
+  // samples in each cell so a column edge falls between two texel centres.
+  const floor = surfaces.filter(
+    (f) => shadedSkylight && f.side === 5 && f.origin[2] === space.floor + 0.5
+  )
+  const floorArea = floor.reduce((a, f) => a + f.du * f.dv, 0)
+  // Cap the extra floor work in large halls and keep each slab on one row.
+  const floorStep = [15, 22.5, 45].find(
+    (step) =>
+      step < spacing &&
+      floorArea / (step * step) <= budget * 0.6 &&
+      floor.every((f) => f.du / step + 2 <= width)
+  )
   const rows = surfaces
-    .map((f) => ({
-      ...f,
-      w: Math.min(width, Math.ceil(f.du / spacing) + 1),
-      h: Math.ceil(f.dv / spacing) + 1,
-    }))
+    .map((f) => {
+      const aligned = floorStep !== undefined && floor.includes(f)
+      const step = aligned ? floorStep : spacing
+      const padding = aligned ? 1 : 0.5
+      return {
+        ...f,
+        padding,
+        w: Math.min(width, Math.ceil(f.du / step) + 2 * padding),
+        h: Math.ceil(f.dv / step) + 2 * padding,
+      }
+    })
     .sort((a, b) => b.h - a.h)
   const corners: number[] = [],
     points: number[] = [],
@@ -69,12 +89,14 @@ export function bakeLight(
   let x = 0,
     y = 0,
     end = 0
-  for (const { id, side, u, v, origin, axis, sign, du, dv, w, h } of rows) {
+  for (const { id, side, u, v, origin, axis, sign, du, dv, w, h, padding } of rows) {
     if (x + w > width) {
       x = 0
       y = end
     }
-    table.set([x + 0.5, y + 0.5, w - 1, h - 1], (id * 6 + side) * 4)
+    const spanU = w - 2 * padding,
+      spanV = h - 2 * padding
+    table.set([x + padding, y + padding, spanU, spanV], (id * 6 + side) * 4)
     for (const idx of [0, 1, 2, 2, 1, 3]) {
       const i = idx % 2,
         j = idx >> 1
@@ -82,9 +104,11 @@ export function bakeLight(
       limits.push(x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5)
       const point = [...origin],
         normal = [0, 0, 0]
-      // First and last texel centres lie just inside the physical edges.
-      point[u] += 0.5 + ((du - 1) * (i * w - 0.5)) / (w - 1)
-      point[v] += 0.5 + ((dv - 1) * (j * h - 0.5)) / (h - 1)
+      // Regular faces sample just inside their edges. Aligned floors
+      // have a guard texel outside each edge for bilinear filtering.
+      const inset = padding === 1 ? 0 : 0.5
+      point[u] += inset + ((du - 2 * inset) * (i * w - padding)) / spanU
+      point[v] += inset + ((dv - 2 * inset) * (j * h - padding)) / spanV
       normal[axis] = sign
       points.push(...point)
       normals.push(...normal)
@@ -141,10 +165,15 @@ export function bakeLight(
     )
   const roomMin = new T.Vector3(...bounds.min)
   const roomMax = new T.Vector3(...bounds.max)
+  // Leave headroom for the bright spill around a window in the 8-bit atlas.
+  const bounceRange = { value: shadedWindow ? 3 : 1 }
   const material = new T.ShaderMaterial({
     uniforms: {
       directMap: { value: null as T.Texture | null },
       bounce: { value: false },
+      shadedSkylight: { value: shadedSkylight },
+      shadedWindow: { value: shadedWindow },
+      bounceRange,
       faceTable: { value: lookup },
       roomMin: { value: roomMin },
       roomMax: { value: roomMax },
@@ -200,6 +229,7 @@ export function bakeLight(
     roomMin,
     roomMax,
     sphereRect,
+    bounceRange,
     dispose() {
       map.dispose()
       lookup.dispose()

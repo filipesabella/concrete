@@ -12,9 +12,9 @@ An endless, generated dream of concrete spaces, walked in first person.
 ## Walk in a browser
 
 [Enter Concrete](https://filipesabella.github.io/concrete/) in a browser with WebGL 2
-and WebAssembly. The walk starts at the entrance of dream 42. Select the seed and room
-to jump to another entrance. To walk offline, open the self-contained file
-`build/concrete.html` after building from source.
+and WebAssembly. Each visit picks a random four-digit seed unless the link specifies
+one. Select the seed and room to jump to another entrance. To walk offline, open
+the self-contained file `build/concrete.html` after building from source.
 
 Click **Enter dream**. Walk with WASD or the arrows, look with the mouse, hold Shift to
 run at 4 m/s, and press Escape to pause. Drag to look if mouse capture is unavailable.

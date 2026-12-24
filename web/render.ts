@@ -8,12 +8,17 @@ import { bakeLight, type Lightmap } from './lightmap.ts'
 import { finish, type Block, type Blocks, type Box, type Glow, type Scene } from './world.ts'
 import type { Walker } from './walker.ts'
 
-// A broad skylight illuminates most of an open room. Full-height columns
-// intercept that light and put much of the room in shadow. Estimate the
-// change in exposure from their surface area relative to the enclosing walls.
-function skylightExposure({ space, bounds }: Scene) {
-  // Mixed lighting still needs the fill from the other fixtures.
-  if (!space.glows.every((g) => g.towards[2] < 0 && g.min[2] > bounds.max[2])) return 1
+// Full-height columns intercept a broad skylight or split the beam from
+// a tall, recessed window. Mixed lighting keeps the regular room exposure.
+function columnLighting({ space, bounds }: Scene) {
+  const [g] = space.glows
+  const tallWindow =
+    space.glows.length === 1 &&
+    g.max[2] - g.min[2] > Math.max(g.max[0] - g.min[0], g.max[1] - g.min[1]) &&
+    [0, 1].some((k) => g.max[k] < bounds.min[k] || g.min[k] > bounds.max[k])
+  const skylight = space.glows.every((g) => g.towards[2] < 0 && g.min[2] > bounds.max[2])
+  if (space.sky || !(skylight || tallWindow))
+    return { gain: 1, shadedSkylight: false, shadedWindow: false }
   const { x, y } = size(bounds)
   const columns = space.solid.filter(
     (b) =>
@@ -22,13 +27,18 @@ function skylightExposure({ space, bounds }: Scene) {
       b.max[2] >= bounds.max[2] &&
       [0, 1].every((k) => b.min[k] > bounds.min[k] && b.max[k] < bounds.max[k])
   )
+  if (tallWindow) return { gain: 1, shadedSkylight: false, shadedWindow: columns.length > 0 }
   const perimeter = columns.reduce((total, b) => {
     const d = size(b)
     return total + d.x + d.y
   }, 0)
   const shade = Math.min(1, perimeter / (x + y))
   // Split the reduction between exposure and direct light in an open room.
-  return T.MathUtils.lerp(0.55, 1, shade)
+  return {
+    gain: T.MathUtils.lerp(0.55, 1, shade),
+    shadedSkylight: columns.length > 0,
+    shadedWindow: false,
+  }
 }
 
 function lightRoom(scene: T.Scene, lights: Glow[], bounds: Box, skylight: number) {
@@ -191,6 +201,7 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
   let light: Lightmap | undefined
   const seconds = { value: 0 }
   let drops: (() => void) | undefined
+  let shadedWindow = false
   let dusk = 0,
     exposure = 1
 
@@ -207,6 +218,7 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
     new T.ShaderMaterial({
       uniforms: {
         pixels: { value: target.texture },
+        windowMeter: { value: 0 },
         reflection: { value: null as T.Texture | null },
         reflectionMatrix: { value: new T.Matrix4() },
         cameraWorld: { value: camera.matrixWorld },
@@ -216,8 +228,25 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
         inverseProjection: { value: camera.projectionMatrixInverse },
       },
       vertexShader: `
+      uniform sampler2D pixels;
+      uniform float windowMeter;
       varying vec2 coord;
+      varying float balance;
       void main() {
+        balance=1.;
+        // Turning from a dark colonnade towards the window can fill the
+        // view with lit concrete. Meter the existing bloom mipmaps once
+        // per screen vertex. Limit the window itself to a bright midtone.
+        if(windowMeter>0.) {
+          float lod=log2(float(textureSize(pixels,0).y)/7.);
+          float meter=0.;
+          for(int i=0;i<12;i++) for(int j=0;j<7;j++) {
+            vec2 point=(vec2(i,j)+.5)/vec2(12.,7.);
+            float light=textureLod(pixels,point,lod).g;
+            meter+=log(.005+min(light,.35))/84.;
+          }
+          balance=mix(1.,clamp(pow(.091/exp(meter),1.55),.39,1.33),windowMeter);
+        }
         coord = uv;
         gl_Position = vec4(position.xy,0.,1.);
       }
@@ -244,15 +273,17 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
       light?.dispose()
       scene = new T.Scene()
       const { space, bounds } = world
-      const skylight = space.sky ? 1 : skylightExposure(world)
-      const lights = space.sky ? [] : lightRoom(scene, space.glows, bounds, skylight)
+      const lighting = columnLighting(world)
+      const { gain } = lighting
+      shadedWindow = lighting.shadedWindow
+      const lights = space.sky ? [] : lightRoom(scene, space.glows, bounds, gain)
       if (space.sky) openAir(scene, space.sky, bounds, seconds)
       exposure = space.sky
         ? space.sky.dawn
           ? 1.34
           : 0.54
-        : skylight * (1.28 + 1.15 * (1 - T.MathUtils.smoothstep(size(bounds).z, 270, 850)))
-      light = bakeLight(gl, world, lights)
+        : gain * (1.28 + 1.15 * (1 - T.MathUtils.smoothstep(size(bounds).z, 270, 850)))
+      light = bakeLight(gl, world, lights, lighting)
       drops = raise(scene, space, false, scans, seconds, light)
       for (const stair of world.stairs) raise(scene, stair, true, scans, seconds)
       // Share a single mirrored view between the pools and the floor 12 cm above.
@@ -281,6 +312,7 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
       camera.position.set(p.x, p.y, p.eye)
       camera.rotation.set(Math.PI / 2 + p.pitch, 0, -p.yaw, 'ZXY')
       dusk += (T.MathUtils.smoothstep(depth, 0, 250) - dusk) * Math.min(1, 2 * dt)
+      post.material.uniforms.windowMeter.value = shadedWindow ? 1 - dusk : 0
       gl.toneMappingExposure = T.MathUtils.lerp(exposure, 0.64, dusk)
       gl.setRenderTarget(target)
       gl.render(scene, camera)

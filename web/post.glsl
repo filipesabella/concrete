@@ -1,4 +1,6 @@
 varying vec2 coord;
+varying float balance;
+uniform float windowMeter;
 uniform sampler2D pixels, depths;
 uniform mat4 inverseProjection, cameraWorld, reflectionMatrix;
 uniform sampler2D reflection;
@@ -35,9 +37,9 @@ void main() {
   float lod=max(1.,log2(1./(stepSize.y*130.)));
   vec3 glow=bloom(lod,stepSize)*.42+bloom(lod+1.6,stepSize)*.29+bloom(lod+3.,stepSize)*.18
            +bloom(lod+4.8,stepSize)*.11;
-  color+=glow*.065;
+  color+=glow*mix(.065,.02,windowMeter);
   color*=1.-.55*dot(coord-.5,coord-.5);
-  gl_FragColor = vec4(color,1.);
+  gl_FragColor = vec4(color*balance,1.);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }

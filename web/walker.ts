@@ -43,16 +43,17 @@ export function look(p: Walker, dx: number, dy: number) {
   p.pitch = Math.min(limit, Math.max(-limit, p.pitch - dy * 0.0016))
 }
 
-const runSpeed = 400
+const speeds = { walk: 150, run: 400, super: 2000 }
 
-export function direction(p: Walker, forward: number, right: number, hurry: boolean) {
-  const speed = hurry ? runSpeed : 150
-  const scale = speed / Math.max(1, Math.hypot(forward, right))
+export function direction(p: Walker, forward: number, right: number, pace: keyof typeof speeds) {
+  const scale = speeds[pace] / Math.max(1, Math.hypot(forward, right))
   const s = Math.sin(p.yaw),
     c = Math.cos(p.yaw)
   const dx = scale * (s * forward + c * right) - p.vx
   const dy = scale * (c * forward - s * right) - p.vy
-  const acceleration = Math.min(1, (600 * tick) / Math.max(1, Math.hypot(dx, dy)))
+  // At super speed normal braking would take over 30 metres.
+  const acceleration =
+    pace === 'super' ? 1 : Math.min(1, (600 * tick) / Math.max(1, Math.hypot(dx, dy)))
   p.vx += dx * acceleration
   p.vy += dy * acceleration
 }
@@ -109,7 +110,7 @@ export function guide(p: Walker, route: Point[]) {
     dy = route[0][1] - p.y
   const turn = Math.atan2(dx, dy) - p.yaw
   p.yaw += Math.atan2(Math.sin(turn), Math.cos(turn)) * 6 * tick
-  const speed = runSpeed / Math.hypot(dx, dy)
+  const speed = speeds.run / Math.hypot(dx, dy)
   p.vx = dx * speed
   p.vy = dy * speed
 }

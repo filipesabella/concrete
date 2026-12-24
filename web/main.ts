@@ -47,7 +47,10 @@ async function start() {
   ])
   const view = renderer(canvas, scans)
   const raw = query.get('seed') ?? ''
-  let seed = /^\d{1,20}$/.test(raw) && BigInt(raw) <= maxSeed ? BigInt(raw) : 42n
+  let seed =
+    /^\d{1,20}$/.test(raw) && BigInt(raw) <= maxSeed
+      ? BigInt(raw)
+      : BigInt(1000 + Math.floor(Math.random() * 9000))
   const exits = query.get('via') ?? ''
   const via = /^\d{1,3}(?:\.\d{1,3})*$/.test(exits) ? exits.split('.').map(Number) : []
   // A shared walk can extend past the last room available for a direct jump.
@@ -63,6 +66,7 @@ async function start() {
     remainder = 0,
     stuck = 0
   const keys = new Set<string>()
+  let superSpeed = false
   const pointers = new Map<number, { x: number; y: number; steer: boolean }>()
   let forward = 0,
     right = 0
@@ -182,6 +186,10 @@ async function start() {
     if (dialog.open || shareDialog.open) return
     if (e.code === 'Escape') {
       if (menu.hidden) pause()
+    } else if (menu.hidden && e.code === 'KeyG') {
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
+      superSpeed = !superSpeed
+      if (!superSpeed) player.vx = player.vy = 0
     } else if (menu.hidden) {
       keys.add(e.code)
       if (e.code.startsWith('Arrow')) e.preventDefault()
@@ -222,13 +230,16 @@ async function start() {
   function step() {
     const { x, y } = player
     if (auto) guide(player, route)
-    else
+    else {
+      const hurry =
+        Math.hypot(forward, right) > 1.65 || keys.has('ShiftLeft') || keys.has('ShiftRight')
       direction(
         player,
         forward + pressed('KeyW', 'ArrowUp') - pressed('KeyS', 'ArrowDown'),
         right + pressed('KeyD', 'ArrowRight') - pressed('KeyA', 'ArrowLeft'),
-        Math.hypot(forward, right) > 1.65 || keys.has('ShiftLeft') || keys.has('ShiftRight')
+        superSpeed ? 'super' : hurry ? 'run' : 'walk'
       )
+    }
     move(player, scene, solid)
     stuck = auto && Math.hypot(player.x - x, player.y - y) < 0.1 ? stuck + tick : 0
     if (stuck > 5) throw Error('Autopilot stuck in room ' + scene.room)

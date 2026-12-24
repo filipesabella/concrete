@@ -195,6 +195,7 @@ export function sphere(
       surfaceMap: { value: scans.Floor_Surface },
       bumpScan: { value: scans.Floor_Normal },
       visibilityMap: { value: light.map.texture },
+      bounceRange: light.bounceRange,
       rect: { value: light.sphereRect },
     })
     shader.vertexShader =

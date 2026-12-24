@@ -33,9 +33,9 @@ test('walking reaches 1.5 m/s and running reaches 4 m/s and stops at a wall', as
   const scene = engine.begin(42n, 1)
   const p = walker(scene)
   Object.assign(p, { x: 0, y: 0, z: 0, yaw: 0 })
-  for (let i = 0; i < 120; i++) direction(p, 1, 0, false)
+  for (let i = 0; i < 120; i++) direction(p, 1, 0, 'walk')
   assert.equal(p.vy, 150)
-  for (let i = 0; i < 120; i++) direction(p, 1, 0, true)
+  for (let i = 0; i < 120; i++) direction(p, 1, 0, 'run')
   assert.equal(p.vy, 400)
   const solid = [
     { min: [-200, -200, -10], max: [200, 200, 0] },
@@ -44,6 +44,15 @@ test('walking reaches 1.5 m/s and running reaches 4 m/s and stops at a wall', as
   for (let i = 0; i < 30; i++) move(p, scene, solid)
   assert.ok(p.y >= 68 && p.y <= 72)
   assert.equal(p.vy, 0)
+})
+
+test('super speed caps diagonal movement at 20 m/s and stops on release', async () => {
+  const engine = await generator(wasm)
+  const p = walker(engine.begin(42n, 1))
+  direction(p, 1, 1, 'super')
+  assert.ok(Math.abs(Math.hypot(p.vx, p.vy) - 2000) < 1e-6)
+  direction(p, 0, 0, 'super')
+  assert.equal(Math.hypot(p.vx, p.vy), 0)
 })
 
 test('seed 42 reaches and climbs through 24 consecutive rooms', async () => {

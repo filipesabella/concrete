@@ -4,7 +4,8 @@ vec3 origin,face;
 uniform highp sampler2D boxes;
 uniform vec4 ball;
 #if EMITTERS > 0
-uniform bool bounce;
+uniform bool bounce, shadedSkylight, shadedWindow;
+uniform float bounceRange;
 uniform vec3 roomMin, roomMax;
 uniform highp sampler2D faceTable, directMap;
 uniform float radiance[EMITTERS];
@@ -57,7 +58,7 @@ float reflected(vec3 point) {
   return energyRange*energy*energy;
 }
 
-vec4 illuminate(float phase) {
+vec4 illuminate(float phase, int samples, bool windowBeam) {
   vec2 visibility=vec2(1.);
   float energy=0.;
   for (int j=0; j<EMITTERS; ++j) {
@@ -84,35 +85,40 @@ vec4 illuminate(float phase) {
     float recess=length(inset.xy);
     float side=recess>0. && !pendant ? abs(dot(face.xy,vec2(-inset.y,inset.x)))/recess : 0.;
     float total=0., lit=0.;
-    for (int i=0; i<48; ++i) {
+    for (int i=0; i<samples; ++i) {
       // Stratify the long dimension so a narrow opening survives at a distance.
-      vec2 uv=vec2(fract(float(i)*.618034+phase),(float(i)+phase)/48.)-.5;
+      vec2 uv=vec2(fract(float(i)*.618034+phase),(float(i)+phase)/float(samples))-.5;
       vec3 ray=delta+u*uv.x+v*uv.y;
       float w=max(0.,dot(face,ray))/pow(max(1.,dot(ray,ray)),2.);
       total+=w;
-      if(i%4==0) ray+=inset*side*.94;
+      if(!windowBeam && i%4==0) ray+=inset*side*.94;
       if(w>0. && trace(ray,1.,true)==1.) lit+=w;
     }
     visibility[j]=total>0.?lit/total:0.;
     // At grazing incidence more of the window's light is diffuse.
     visibility[j]*=1.-.49*side;
     float projected=pendant ? length(delta) : abs(dot(delta,cross(u,v)));
-    energy+=lit*projected*radiance[j]/(48.*3.141593);
+    energy+=lit*projected*radiance[j]/(float(samples)*3.141593);
   }
   return vec4(visibility,sqrt(min(1.,energy/energyRange)),1.);
 }
 
-// Narrow windows leave very few visible samples near the beam edge.
+// Recessed openings leave very few visible samples near the beam edge.
 // Filter in square-root space so the bright centre doesn't wash out
 // that edge. Stay within this face even at the wall/ceiling junction.
-vec2 windowVisibility() {
+vec2 windowVisibility(vec2 centre) {
   // Symmetric binomial weights, summing to 64 along each axis.
-  const float kernel[4]=float[4](20.,15.,6.,1.);
+  const float wide[4]=float[4](20.,15.,6.,1.);
+  const float narrow[4]=float[4](24.,16.,4.,0.);
+  int radius=shadedWindow ? 2 : 3;
   vec2 filtered=vec2(0.);
-  for(int i=-3;i<=3;i++) for(int j=-3;j<=3;j++) {
+  for(int i=-radius;i<=radius;i++) for(int j=-radius;j<=radius;j++) {
     vec2 q=clamp(gl_FragCoord.xy+vec2(i,j),faceLimits.xy,faceLimits.zw);
-    float weight=kernel[abs(i)]*kernel[abs(j)]/4096.;
-    filtered+=weight*sqrt(texelFetch(directMap,ivec2(q),0).rg);
+    float weight=shadedWindow ? narrow[abs(i)]*narrow[abs(j)] : wide[abs(i)]*wide[abs(j)];
+    vec4 tap=texelFetch(directMap,ivec2(q),0);
+    // Texels buried in columns carry no lighting. Extend the visible face
+    // across them to avoid a dark rim where the beam meets a column.
+    filtered+=weight/4096.*sqrt(shadedWindow && tap.a==0. ? centre : tap.rg);
   }
   return filtered*filtered;
 }
@@ -131,7 +137,8 @@ void main() {
   // interior lighting through that overlap so filtering never pulls black
   // texels from behind the wall into the last visible strip.
   vec3 boundary=mix(roomMax,roomMin,greaterThan(axisNormal,vec3(0)));
-  if (abs(dot(origin-boundary,axisNormal)-.5)<.1) {
+  bool onBoundary=abs(dot(origin-boundary,axisNormal)-.5)<.1;
+  if (onBoundary) {
     origin=clamp(origin,roomMin+.5,roomMax-.5);
   }
 #endif
@@ -148,21 +155,42 @@ void main() {
   vec2 visibility=vec2(1.);
   float phase=fract(52.982 * fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))));
 #if EMITTERS > 0
+  bool skylitFloor=shadedSkylight && onBoundary && axisNormal.z>.5;
+  bool windowBeam=shadedWindow && onBoundary;
   if (!bounce) {
-    gl_FragColor=illuminate(phase);
+    // Sample the same points on the skylight across the floor so neighbouring
+    // texels agree on the column's silhouette. Finer strata keep the soft
+    // edge from stepping as more of the opening comes into view.
+    int rays=skylitFloor ? 144 : windowBeam ? 96 : 48;
+    gl_FragColor=illuminate(skylitFloor || windowBeam ? .5 : phase, rays, windowBeam);
     return;
   }
   visibility=texelFetch(directMap,ivec2(gl_FragCoord.xy),0).rg;
-  // Only soften light from recessed wall openings on the room ceiling.
-  // Keep the original shadow detail on the floor and around obstacles.
+  // Columns split the skylight into narrow slivers on perimeter walls.
+  // Filter those shadows without softening the floor or the columns.
+  bool skylitWall=shadedSkylight && onBoundary && axisNormal.z==0.;
   bvec2 window=bvec2(false);
-  if(axisNormal.z<-.5 && abs(origin.z-roomMax.z)<1.) {
+  if(onBoundary && axisNormal.z<-.5 && !shadedWindow) {
     for(int j=0;j<EMITTERS;j++) {
       vec2 p=centres[j].xy;
       window[j]=any(notEqual(p,clamp(p,roomMin.xy,roomMax.xy)));
     }
   }
-  if(any(window)) visibility=mix(visibility,windowVisibility(),window);
+  if(skylitWall) visibility=windowVisibility(visibility)*.94;
+  else if(any(window)) visibility=mix(visibility,windowVisibility(visibility),window);
+  // A single tall window projects the same narrow beam across the floor,
+  // ceiling and far wall. Preserve slivers seen obliquely through the
+  // recess while compressing highlights immediately under the opening.
+  vec2 toWindow=centres[0].xy-origin.xy;
+  float distanceToWindow=length(toWindow)/length(roomMax.xy-roomMin.xy);
+  vec2 inset=centres[0].xy-clamp(centres[0].xy,roomMin.xy,roomMax.xy);
+  vec2 outward=inset/max(1.,length(inset));
+  if(windowBeam) {
+    float grazing=1.-smoothstep(.48,.60,abs(dot(normalize(toWindow),outward)));
+    float gain=axisNormal.z==0. ? 1. : mix(.34,1.25,smoothstep(.03,.46,distanceToWindow));
+    if(axisNormal.z>.5) gain*=.52;
+    visibility=windowVisibility(visibility)*gain*(1.+6.*grazing);
+  }
 #endif
   // Cosine-weighted hemisphere, preserving both short contact and longer
   // distances. An overhang receives less sky than an exposed roof.
@@ -173,7 +201,10 @@ void main() {
 #if EMITTERS > 0
   float reach=length(roomMax-roomMin)+200.;
   // Reduce noise in the dim bounce just outside a window's beam.
-  int samples=any(window) ? 96 : 32;
+  int samples=any(window) || windowBeam ? 96 : 32;
+  // A few rays hitting bright concrete under the skylight can dominate
+  // the bounce on an otherwise dim wall. Limit each ray before averaging.
+  float bounceLimit=skylitWall ? .35 : shadedWindow ? 2. : energyRange;
 #else
   float reach=3000.;
   const int samples=20;
@@ -187,11 +218,33 @@ void main() {
     // Measure the fraction of the room visible to the diffuse fill. Use a
     // broad radius so a corner darkens gradually, even in a very tall room.
     openness.x+=smoothstep(0.,min(reach*.17,roomMax.z-roomMin.z),d);
-    openness.y+=reflected(origin+d*ray);
+    openness.y+=min(reflected(origin+d*ray),bounceLimit);
 #else
     openness.x+=d/(d+95.);
     openness.y+=smoothstep(0.,1400.,d)*max(0.,ray.z);
 #endif
   }
-  gl_FragColor=vec4(visibility,openness/float(samples));
+  openness/=float(samples);
+#if EMITTERS > 0
+  // Approximate light from further bounces where a column screens the
+  // main skylight. Keep the directly lit floor at its original exposure.
+  if(skylitFloor)
+    openness.y+=.21*(1.-visibility.x);
+  if(shadedWindow) {
+    // The columns screen the far end from diffuse light. Most of the
+    // returning light falls on the wall around the opening and the floor.
+    float farEnd=smoothstep(.34,.80,distanceToWindow);
+    float spill=1.-smoothstep(0.,.48,distanceToWindow);
+    openness*=1.-vec2(1.,.6)*farEnd;
+    openness.y+=.35*spill*spill;
+    if(onBoundary && axisNormal.z>.5)
+      openness.y+=.38*(1.-smoothstep(.25,.8,distanceToWindow));
+    if(onBoundary && dot(face.xy,outward)<-.99) {
+      float edge=min(roomMax.z-origin.z,origin.z-roomMin.z);
+      openness.y+=2.4*spill*spill*smoothstep(0.,120.,edge);
+    }
+    openness.y/=bounceRange;
+  }
+#endif
+  gl_FragColor=vec4(visibility,openness);
 }

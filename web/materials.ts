@@ -97,6 +97,7 @@ export function casting(
       shader.fragmentShader.replace('#include <normal_fragment_maps>', concrete)
     if (light) {
       shader.uniforms.visibilityMap = { value: light.map.texture }
+      shader.uniforms.bounceRange = light.bounceRange
       shader.uniforms.faceTable = { value: light.lookup }
       shader.uniforms.roomMin = { value: light.roomMin }
       shader.uniforms.roomMax = { value: light.roomMax }
@@ -164,7 +165,7 @@ export function casting(
 
 export function litSurface(source: string) {
   return (
-    'uniform sampler2D visibilityMap; varying vec2 lightingUV; varying vec4 limits;\n' +
+    'uniform sampler2D visibilityMap; uniform float bounceRange; varying vec2 lightingUV; varying vec4 limits;\n' +
     source
       .replace(
         '#include <lights_fragment_begin>',
@@ -206,7 +207,7 @@ export function litSurface(source: string) {
             #endif
             reflectedLight.indirectDiffuse*=mix(fill,1.,smoothstep(.2,.94,indirect.x));
             reflectedLight.indirectDiffuse+=diffuseColor.rgb*bounceColor
-              /max(.01,bounceColor.r)*(.15*indirect.y);
+              /max(.01,bounceColor.r)*(.15*indirect.y*bounceRange);
           #else
             float openSpace = smoothstep(.02,.94,lighting.b);
             float skyLight = clamp(lighting.a*1.6,0.,1.);
