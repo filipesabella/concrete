@@ -69,6 +69,11 @@ export function casting(
       floorBump: { value: scans.Floor_Normal },
       floorSurface: { value: scans.Floor_Surface },
       raining: { value: !!rain },
+      rainBounds: {
+        value: rain
+          ? new T.Vector4(rain.min[0], rain.min[1], rain.max[0], rain.max[1])
+          : new T.Vector4(),
+      },
       shelterMin: { value: vec(rain?.shelter.min ?? [0, 0, 0]) },
       shelterMax: { value: vec(rain?.shelter.max ?? [0, 0, 0]) },
     })
@@ -99,6 +104,7 @@ export function casting(
       uniform vec3 skyDirection;
       uniform int form;
       uniform bool piece, raining, outside, staircase;
+      uniform vec4 rainBounds;
       uniform vec3 shelterMin, shelterMax;
     ` +
       shader.fragmentShader.replace('#include <normal_fragment_maps>', concrete)
@@ -124,7 +130,9 @@ export function casting(
           `
           // A thin film on exposed concrete catches the overcast sky even
           // between the patches of water that reflect a sharp image.
-          if (falling && top) outgoingLight+=.45*reflectedLight.indirectDiffuse;
+          if (raining && top) outgoingLight+=.45*rainAmount*reflectedLight.indirectDiffuse;
+          // Less light bounces back from the walls under a gallery.
+          outgoingLight*=1.-shade*(top ? .31 : wall ? .55 : .13);
           // Beyond the lightmap, the bright side of the cloud cover gives
           // each exposed wall a different share of the diffuse sky.
           if (offshore && wall) {

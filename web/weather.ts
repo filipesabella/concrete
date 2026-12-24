@@ -130,7 +130,7 @@ function rainfall(rain: Rain, seconds: Clock) {
       void main(){
         const float radius=1200.;
         vec3 p=drop*(2.*radius);
-        p.z-=seconds*(200.+fract(drop.x*97.)*80.);
+        p.z-=seconds*(240.+fract(drop.x*97.)*96.);
         p-=2.*radius*floor((p-cameraPosition)/(2.*radius)+.5);
         float base = low.z;
         if (p.y > high.y) base = walls.x;

@@ -106,13 +106,27 @@ if(wall) {
   tint=mix(tint,vec3(.42),lime*thin*runoff*.2*mix(.4,1.,damp));
 }
 
-bool sheltered=all(greaterThan(place.xy,shelterMin.xy)) && all(lessThan(place.xy,shelterMax.xy))
-               && place.z<shelterMax.z-1.;
-bool falling=raining && !sheltered;
+float rainAmount=raining ? 1. : 0.;
+float shade=0.;
+vec2 toWall=min(place.xy-rainBounds.xy,rainBounds.zw-place.xy);
+float wallDistance=min(toWall.x,toWall.y);
+if(raining && shelterMax.z>shelterMin.z && place.z<=shelterMin.z+.1
+   && above>=-.1 && wallDistance>=-5.) {
+  // Only the free edge admits sky. The other three sides meet the walls.
+  vec2 low=mix(vec2(1e5),place.xy-shelterMin.xy,greaterThan(shelterMin.xy,rainBounds.xy));
+  vec2 high=mix(vec2(1e5),shelterMax.xy-place.xy,lessThan(shelterMax.xy,rainBounds.zw));
+  vec2 inset=min(low,high);
+  float depth=min(inset.x,inset.y);
+  // The farther below the slab, the more gradually the sky disappears.
+  float spread=42.+.65*(shelterMin.z-place.z);
+  shade=.5+.5*depth/sqrt(depth*depth+spread*spread);
+  float fringe=depth+(broad-.5)*95.+(fine-.5)*35.;
+  rainAmount=1.-smoothstep(-65.,95.,fringe);
+}
 // Buildings standing in the sea have their own waterline. The room's
 // floor height would leave a horizontal tide mark across every facade.
 bool offshore=raining && place.z-local.z-halfSize.z<seaLevel;
-float wet=falling ? (top ? .85 : piece ? mix(.35,.75,saturate(face.z)) : wall ? .1+.4*broad : 0.) : 0.;
+float wet=rainAmount*(top ? .85 : piece ? mix(.35,.75,saturate(face.z)) : wall ? .1+.4*broad : 0.);
 if(wall) {
   float rise=damp*(25.+150.*field(vec2(p.x/170.,0),side+59));
   float height=offshore ? place.z-seaLevel : above;
@@ -129,8 +143,11 @@ if(wall) {
 float puddle=0.;
 if(top && !staircase) {
   float lie=field(p/330.,side+61)+(surface.b-.5)*.05;
-  float threshold=falling ? .47 : outside ? .52 : 1.-.4*damp;
+  float threshold=outside ? .52-.05*rainAmount : 1.-.4*damp;
   puddle=smoothstep(threshold,threshold+.035,lie);
+  // At grazing angles a reflection texel can straddle the wall and
+  // pick up sky beyond it. Keep a damp contact strip at the perimeter.
+  if(raining && abs(above)<.5) puddle*=smoothstep(0.,28.,wallDistance);
   wet=max(wet,smoothstep(threshold-.12,threshold+.02,lie));
   #ifdef DOORS
     // The covered part of the threshold dries before the first step.
@@ -141,7 +158,7 @@ if(top && !staircase) {
 tint*=mix(vec3(1),top ? vec3(.7,.695,.685) : vec3(.62,.615,.605),wet);
 roughnessFactor=mix(roughnessFactor*(1.-.4*wet),.04,puddle);
 slope*=1.-.97*puddle;
-if(falling && puddle>0.) slope+=rings(place.yx,seconds,pixel)*.3*puddle;
+if(rainAmount>0. && puddle>0.) slope+=rings(place.yx,seconds,pixel)*.3*puddle*rainAmount;
 if(turned) slope=slope.yx;
 vec3 castNormal=normalize(face*sqrt(saturate(1.-dot(slope,slope)))+across*slope.x+down*slope.y);
 if(chamfer>.5) {

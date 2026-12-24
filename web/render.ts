@@ -140,7 +140,20 @@ function raise(
   const kind = (f: number) => blocks.solid.filter((b) => b.finish === f)
   const ocean = kind(finish.water).filter((b) => b.max[2] <= blocks.floor - 300)
   const seaLevel = ocean.length ? Math.max(...ocean.map((b) => b.max[2])) : undefined
-  const concrete = kind(finish.concrete)
+  const rain = blocks.sky?.rain
+  const concrete = kind(finish.concrete).map((b) => {
+    if (!rain || !vec(b.min).equals(vec(rain.shelter.min)) || !vec(b.max).equals(vec(rain.shelter.max)))
+      return b
+    // Let the slab overlap its supporting walls by half a centimetre.
+    // Flush triangle edges can otherwise show pinholes of sky at a distance.
+    const min = vec(b.min)
+    const max = vec(b.max)
+    if (min.x === rain.min[0]) min.x -= 0.5
+    if (min.y === rain.min[1]) min.y -= 0.5
+    if (max.x === rain.max[0]) max.x += 0.5
+    if (max.y === rain.max[1]) max.y += 0.5
+    return { ...b, min: min.toArray(), max: max.toArray() }
+  })
   const structure = boxes(
     scene,
     concrete,
