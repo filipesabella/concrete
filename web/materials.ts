@@ -2,11 +2,13 @@ import * as T from 'three'
 import type { Lightmap } from './lightmap.ts'
 import type { Blocks, Box, Glow, Point } from './world.ts'
 import concrete from './concrete.glsl'
+import doorway from './doorway.glsl'
 import noise from './noise.glsl'
 
 export const vec = (p: Point) => new T.Vector3(...p)
 export const size = (b: Box) => vec(b.max).sub(vec(b.min))
 export const middle = (b: Box) => vec(b.min).lerp(vec(b.max), 0.5)
+export const skyDirection = (sun: Point) => vec(sun).add(new T.Vector3(0.25, 0.25, 0.16)).normalize()
 
 export async function textures() {
   const loader = new T.TextureLoader()
@@ -40,13 +42,15 @@ export function casting(
   piece: boolean,
   stair: boolean,
   seconds: { value: number },
-  light?: Lightmap
+  light?: Lightmap,
+  seaLevel?: number
 ) {
   const form = piece ? 1 : blocks.form
   const wall = ['Boards', 'UprightBoards', 'Panels'][form]
   const rain = blocks.sky?.rain
   const material = new T.MeshStandardMaterial()
-  material.customProgramCacheKey = () => (stair ? 'stair' : piece ? 'furniture' : 'room')
+  const doors = light?.doorways.length ?? 0
+  material.customProgramCacheKey = () => (stair ? 'stair' : piece ? 'furniture' : 'room') + doors
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, {
       seconds,
@@ -56,6 +60,8 @@ export function casting(
       piece: { value: piece },
       damp: { value: blocks.damp / 100 },
       floorLevel: { value: blocks.floor },
+      seaLevel: { value: seaLevel ?? blocks.floor },
+      skyDirection: { value: blocks.sky ? skyDirection(blocks.sky.sun) : new T.Vector3() },
       wallColor: { value: scans[wall + '_Color'] },
       wallBump: { value: scans[wall + '_Normal'] },
       wallSurface: { value: scans[wall + '_Surface'] },
@@ -89,18 +95,15 @@ export function casting(
       noise +
       `
       uniform sampler2D wallColor, wallBump, wallSurface, floorColor, floorBump, floorSurface;
-      uniform float damp, floorLevel, seconds;
+      uniform float damp, floorLevel, seaLevel, seconds;
+      uniform vec3 skyDirection;
       uniform int form;
       uniform bool piece, raining, outside, staircase;
       uniform vec3 shelterMin, shelterMax;
     ` +
       shader.fragmentShader.replace('#include <normal_fragment_maps>', concrete)
-    if (light) {
-      shader.uniforms.visibilityMap = { value: light.map.texture }
-      shader.uniforms.bounceRange = light.bounceRange
+    if (light && !stair) {
       shader.uniforms.faceTable = { value: light.lookup }
-      shader.uniforms.roomMin = { value: light.roomMin }
-      shader.uniforms.roomMax = { value: light.roomMax }
       shader.vertexShader =
         'uniform highp sampler2D faceTable; varying vec2 lightingUV; varying vec4 limits;\n' +
         shader.vertexShader.replace(
@@ -115,20 +118,41 @@ export function casting(
           limits=vec4(rect.xy,rect.xy+rect.zw);
         `
         )
-      shader.fragmentShader =
-        'uniform vec3 roomMin, roomMax;\n' +
-        litSurface(shader.fragmentShader).replace(
+      shader.fragmentShader = litSurface(shader.fragmentShader)
+        .replace(
           '#include <opaque_fragment>',
           `
-          // Ambient fill falls away through the doorway into the stair.
-          if (!outside) {
-            float depth=length(place.xy-clamp(place.xy,roomMin.xy,roomMax.xy));
-            outgoingLight-=reflectedLight.indirectDiffuse*.87*smoothstep(0.,24.,depth);
+          // A thin film on exposed concrete catches the overcast sky even
+          // between the patches of water that reflect a sharp image.
+          if (falling && top) outgoingLight+=.45*reflectedLight.indirectDiffuse;
+          // Beyond the lightmap, the bright side of the cloud cover gives
+          // each exposed wall a different share of the diffuse sky.
+          if (offshore && wall) {
+            float skylight=.96+.51*dot(face,skyDirection);
+            float skyView=mix(.61,1.,smoothstep(0.,1800.,place.z-seaLevel));
+            outgoingLight*=skylight*skyView;
           }
           #include <opaque_fragment>
           // Carry the puddle mask to the reflection pass in the opaque alpha.
-          gl_FragColor.a=1.-(abs(above)<.5 ? puddle : 0.);
+          gl_FragColor.a=1.-puddle;
         `
+        )
+        .replace(
+          '#include <fog_fragment>',
+          `
+          #ifdef USE_FOG
+            if (offshore) {
+              // Radial distance keeps the haze fixed while turning. The
+              // upper storeys rise out of the denser mist at sea level.
+              float altitude=max(0.,place.z-seaLevel);
+              float density=fogDensity*mix(.87,.64,smoothstep(0.,4200.,altitude));
+              float opticalDepth=length(vViewPosition)*density;
+              gl_FragColor.rgb=mix(gl_FragColor.rgb,fogColor,1.-exp(-opticalDepth*opticalDepth));
+            } else {
+              #include <fog_fragment>
+            }
+          #endif
+          `
         )
     }
     // Each stair keeps its own two lights as the space beyond it changes.
@@ -158,6 +182,27 @@ export function casting(
           #include <opaque_fragment>
         `
         )
+    }
+    if (light) {
+      shader.uniforms.doors = { value: light.doorways }
+      shader.uniforms.visibilityMap = { value: light.map.texture }
+      shader.uniforms.bounceRange = light.bounceRange
+      shader.fragmentShader =
+        `#define DOORS ${doors}\n` +
+        (stair ? 'uniform sampler2D visibilityMap; uniform float bounceRange;\n' : '') +
+        shader.fragmentShader
+          .replace('void main() {', doorway + '\nvoid main() {')
+          .replace(
+            '#include <aomap_fragment>',
+            'vec3 roomFill=reflectedLight.indirectDiffuse;\n#include <aomap_fragment>'
+          )
+          .replace(
+            '#include <opaque_fragment>',
+            `
+            outgoingLight=mix(outgoingLight,roomFill*spill.x,spill.y);
+            #include <opaque_fragment>
+            `
+          )
     }
   }
   return material

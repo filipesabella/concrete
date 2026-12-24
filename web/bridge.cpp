@@ -126,7 +126,11 @@ const char* scene() {
            ",\"entrance\":" + triple(entrance(walk)) +
            ",\"heading\":" + to_string(int(entranceHeading(walk))) + ",\"bounds\":{" +
            bounds(apply(transform, inCentimetres(interiorOf(s)))) + "}" +
-           ",\"space\":" + blocks(apply(transform, blocksOf(s))) +
+           ",\"space\":" + blocks(apply(transform, blocksOf(s))) + ",\"doorways\":" +
+           list(doorwaysOf(s),
+                [&](Box door) {
+                  return "{" + bounds(apply(transform, inCentimetres(door))) + "}";
+                }) +
            ",\"stairs\":" + list(stairsAround(walk), [](const Stair& stair) {
              return blocks(blocksOf(stair));
            });

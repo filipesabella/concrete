@@ -129,6 +129,33 @@ export function bakeLight(
     }
     end += 65
   }
+  const roomMin = new T.Vector3(...bounds.min)
+  const roomMax = new T.Vector3(...bounds.max)
+  // Measure from the room side of the opening. The wall is split between
+  // two meshes, but light should fall off from the same plane on both.
+  const doorways = world.doorways.map(({ min, max }, i) => {
+    const centre = new T.Vector3(...min).lerp(new T.Vector3(...max), 0.5)
+    const origin = centre.clone().clamp(roomMin, roomMax)
+    const outward = centre.sub(origin).normalize()
+    // A single texel per indoor opening looks back into the room. Outdoors
+    // the hemisphere light already supplies the diffuse sky at the door.
+    if (lights.length) {
+      const sample = origin.clone().addScaledVector(outward, -0.5)
+      for (const idx of [0, 1, 2, 2, 1, 3]) {
+        corners.push(i + (idx % 2), end + (idx >> 1), 0)
+        limits.push(i + 0.5, end + 0.5, i + 0.5, end + 0.5)
+        points.push(sample.x, sample.y, sample.z)
+        normals.push(-outward.x, -outward.y, 0)
+      }
+    }
+    const span = outward.x ? max[1] - min[1] : max[0] - min[0]
+    return {
+      origin: origin.setZ(min[2]),
+      outward: new T.Vector2(outward.x, outward.y),
+      size: new T.Vector2(span, max[2] - min[2]),
+    }
+  })
+  if (lights.length) end++
   const lookup = new T.DataTexture(table, 6, concrete.length, T.RGBAFormat, T.FloatType)
   lookup.needsUpdate = true
   const map = new T.WebGLRenderTarget(width, end, { depthBuffer: false })
@@ -163,8 +190,6 @@ export function bakeLight(
             .multiplyScalar(basis.x ? p.width : p.height)
         : new T.Vector3()
     )
-  const roomMin = new T.Vector3(...bounds.min)
-  const roomMax = new T.Vector3(...bounds.max)
   // Leave headroom for the bright spill around a window in the 8-bit atlas.
   const bounceRange = { value: shadedWindow ? 3 : 1 }
   const material = new T.ShaderMaterial({
@@ -226,8 +251,8 @@ export function bakeLight(
   return {
     map,
     lookup,
-    roomMin,
-    roomMax,
+    doorways,
+    shadedWindow,
     sphereRect,
     bounceRange,
     dispose() {

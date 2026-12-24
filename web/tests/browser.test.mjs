@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import sharp from 'sharp'
 import { browserWalk } from '../browser.mjs'
 
 test('offline walk, menus, sharing, rain and stair views', async (t) => {
@@ -67,6 +68,26 @@ test('offline walk, menus, sharing, rain and stair views', async (t) => {
   await open({ seed: 42, room: 10, view: 5 })
   assert.equal(await page.locator('canvas').getAttribute('data-views'), '6')
   await open({ seed: 42, room: 7, view: 1 })
+  // Rain on a raised gallery needs a second reflection above the main floor.
+  await open({ seed: 42, room: 6, via: '2.1.1.1', view: 1 })
+  // View 4 looks into the stair from just beyond the jamb. Sample the
+  // same wall near the opening and deeper in, clear of the landing lamp.
+  for (const [room, via] of [[6, '2.1.1.1'], [5, '2.1.1']]) {
+    await open({ seed: 42, room, via, view: 4 })
+    const shot = await page.screenshot()
+    const brightness = async (left) => {
+      const [value] = await sharp(shot)
+        .extract({ left, top: 105, width: 35, height: 60 })
+        .resize(1, 1, { fit: 'fill' })
+        .greyscale()
+        .raw()
+        .toBuffer()
+      return value
+    }
+    const near = await brightness(20)
+    const far = await brightness(175)
+    assert.ok(near > far + 10, `Room ${room} stair wall should fade from ${near} to ${far}`)
+  }
   await open({ seed: 42, room: 3, via: 2, view: 1 })
   assert.equal(await page.locator('canvas').getAttribute('data-room'), '3')
   assert.deepEqual(errors, [])

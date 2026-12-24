@@ -1,7 +1,7 @@
 import * as T from 'three'
 import { Reflector } from 'three/addons/objects/Reflector.js'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
-import { litSurface, middle, size, vec, type Scans } from './materials.ts'
+import { litSurface, middle, size, skyDirection, vec, type Scans } from './materials.ts'
 import type { Ball, Box, Rain, Sky } from './world.ts'
 import noise from './noise.glsl'
 import surface from './sphere.glsl'
@@ -22,12 +22,10 @@ const vertexShader = `
 
 export function openAir(scene: T.Scene, sky: Sky, bounds: Box, seconds: Clock) {
   const centre = middle(bounds)
-  const sun = vec(sky.sun)
-    .add(new T.Vector3(0.25, 0.25, 0.16))
-    .normalize()
+  const sun = skyDirection(sky.sun)
   const strength = 0.55 + sky.strength / 100
   const fog = sky.dawn ? new T.Color(0.78, 0.62, 0.56) : new T.Color(0.72, 0.79, 0.9)
-  scene.fog = new T.FogExp2(fog.multiplyScalar(strength), sky.rain ? 0.000066 : 0.000027)
+  scene.fog = new T.FogExp2(fog.multiplyScalar(strength), sky.rain ? 0.000075 : 0.000027)
   const dome = new T.Mesh(
     new T.SphereGeometry(195000, 48, 24),
     new T.ShaderMaterial({
@@ -98,20 +96,18 @@ export function openAir(scene: T.Scene, sky: Sky, bounds: Box, seconds: Clock) {
 }
 
 function rainfall(rain: Rain, seconds: Clock) {
-  // A repeatable field of falling streaks. Keep them out of the stair enclosures.
-  const extent = size(rain)
-  const positions = []
-  let seed = 42
-  const random = () => T.MathUtils.seededRandom(seed++)
-  for (let i = 0; i < 12000; i++) {
-    const x = rain.min[0] - 550 + random() * (extent.x + 1100)
-    const y = rain.min[1] - 550 + random() * (extent.y + 1100)
-    const z = random() * (extent.z + 2000)
-    positions.push(x, y, z, x, y, z)
-  }
-  const geometry = new T.BufferGeometry()
-  geometry.setAttribute('position', new T.Float32BufferAttribute(positions, 3))
-  const rainLines = new T.LineSegments(
+  // Repeat a fixed volume around the camera. Drops stay in world space and
+  // wrap beyond the visible radius, keeping density independent of room size.
+  const positions = Float32Array.from({ length: 18000 * 3 }, (_, i) => T.MathUtils.seededRandom(42 + i))
+  // Give nearby drops a soft edge and a longer trail in perspective.
+  const geometry = new T.InstancedBufferGeometry()
+  geometry.setIndex([0, 1, 2, 2, 1, 3])
+  geometry.setAttribute(
+    'position',
+    new T.Float32BufferAttribute([-1, 0, 0, 1, 0, 0, -1, 1, 0, 1, 1, 0], 3)
+  )
+  geometry.setAttribute('drop', new T.InstancedBufferAttribute(positions, 3))
+  const rainLines = new T.Mesh(
     geometry,
     new T.ShaderMaterial({
       transparent: true,
@@ -125,25 +121,40 @@ function rainfall(rain: Rain, seconds: Clock) {
         walls: { value: new T.Vector4().fromArray(rain.walls) },
       },
       vertexShader: `
+      attribute vec3 drop;
       uniform float seconds;
       uniform vec3 low, high, dryMin, dryMax;
       uniform vec4 walls;
       varying float opacity;
+      varying vec2 trail;
       void main(){
-        vec3 p = position;
-        p.z = low.z + mod(p.z - seconds * (200. + fract(p.x) * 80.), high.z - low.z + 2000.);
+        const float radius=1200.;
+        vec3 p=drop*(2.*radius);
+        p.z-=seconds*(200.+fract(drop.x*97.)*80.);
+        p-=2.*radius*floor((p-cameraPosition)/(2.*radius)+.5);
         float base = low.z;
         if (p.y > high.y) base = walls.x;
         if (p.x > high.x) base = walls.y;
         if (p.y < low.y) base = walls.z;
         if (p.x < low.x) base = walls.w;
         if (all(greaterThan(p.xy,dryMin.xy)) && all(lessThan(p.xy,dryMax.xy))) base = dryMax.z;
-        opacity = p.z < base ? 0. : .065 * (1.-smoothstep(600.,2800.,distance(p,cameraPosition)));
-        p.z += float(gl_VertexID % 2) * 14.;
-        gl_Position = projectionMatrix * viewMatrix * vec4(p,1.);
+        float d=distance(p,cameraPosition);
+        opacity = p.z < base ? 0. : .14*smoothstep(35.,160.,d)*(1.-smoothstep(250.,radius,d));
+        trail=position.xy;
+        p.z += trail.y * 22.;
+        vec4 v=viewMatrix*vec4(p,1.);
+        v.x+=trail.x*max(.38,d*.0012);
+        gl_Position = projectionMatrix * v;
       }
     `,
-      fragmentShader: 'varying float opacity; void main(){ gl_FragColor=vec4(.8,.87,1.,opacity); }',
+      fragmentShader: `
+      varying float opacity;
+      varying vec2 trail;
+      void main(){
+        float weight=(1.-abs(trail.x))*smoothstep(0.,.15,trail.y)*(1.-smoothstep(.35,1.,trail.y));
+        gl_FragColor=vec4(.8,.87,1.,opacity*weight);
+      }
+    `,
     })
   )
   rainLines.frustumCulled = false
@@ -379,9 +390,21 @@ export function pools(
   return mirror
 }
 
-export function movingWater(seconds: Clock, sea: boolean) {
+export function movingWater(seconds: Clock, sea: boolean, sky: Sky | undefined, towers: Box[]) {
   return new T.ShaderMaterial({
-    uniforms: { seconds, sea: { value: sea } },
+    defines: { TOWERS: towers.length },
+    uniforms: {
+      seconds,
+      sea: { value: sea },
+      rainHaze: { value: sky?.rain ? 0.71 * (0.55 + sky.strength / 100) : 0 },
+      footprints: {
+        value: towers.map((tower) => {
+          const c = middle(tower)
+          const extent = size(tower)
+          return new T.Vector4(c.x, c.y, extent.x / 2, extent.y / 2)
+        }),
+      },
+    },
     transparent: !sea,
     depthWrite: sea,
     vertexShader,
@@ -391,11 +414,46 @@ export function movingWater(seconds: Clock, sea: boolean) {
       varying vec3 place;
       uniform float seconds;
       uniform bool sea;
+      uniform float rainHaze;
+      #if TOWERS > 0
+      uniform vec4 footprints[TOWERS];
+      // On rough water only the lower part of a tower remains legible.
+      // Project each footprint towards the eye and break up the reflection
+      // with the waves, without rendering the scene a second time.
+      float reflectedTowers(float wave) {
+        vec2 ray=normalize(place.xy-cameraPosition.xy);
+        vec2 across=vec2(-ray.y,ray.x);
+        float shade=0.;
+        for(int i=0;i<TOWERS;++i) {
+          vec2 offset=footprints[i].xy-place.xy;
+          vec2 halfSpan=footprints[i].zw;
+          vec2 gap=max(abs(offset)-halfSpan,0.);
+          float distanceToBase=length(gap);
+          float width=dot(halfSpan,abs(across));
+          float blur=35.+distanceToBase*.28;
+          float edge=width-abs(dot(offset,across)+(wave-.7)*blur*2.);
+          float silhouette=smoothstep(-blur,blur,edge)*smoothstep(0.,width,dot(offset,ray));
+          // The building occludes the sky right up to the waterline, even
+          // where a wave breaks the reflected edge at a corner.
+          float contact=1.-smoothstep(0.,180.,distanceToBase);
+          shade=max(shade,max(contact,silhouette)*exp(-distanceToBase/(width+500.)));
+        }
+        return shade;
+      }
+      #endif
       void main() {
         if (sea) {
           float wave = clouds(place.xy/260.+seconds*.08) + .4*clouds(place.xy/70.-seconds*.15);
           vec3 seaColor = vec3(.13,.15,.19)*(.84+.21*wave);
-          gl_FragColor = vec4(mix(seaColor,vec3(.29,.32,.38),smoothstep(22000.,116000.,distance(place,cameraPosition))),1.);
+          float d=distance(place,cameraPosition);
+          vec3 haze=rainHaze>0. ? vec3(.73,.84,1.07)*rainHaze : vec3(.29,.32,.38);
+          float fog=rainHaze>0. ? 1.-exp(-d*d/80000000.) : smoothstep(22000.,116000.,d);
+          vec3 water=mix(seaColor,haze,fog);
+          #if TOWERS > 0
+            vec3 reflected=mix(vec3(.04,.05,.06),haze,1.-exp(-d*d/220000000.));
+            water=mix(water,reflected,reflectedTowers(wave)*.85);
+          #endif
+          gl_FragColor=vec4(water,1.);
         } else {
           float flow = clouds(vec2((place.x+place.y)/5.,(place.z+seconds*420.)/90.));
           gl_FragColor = vec4(vec3(.55,.65,.72)*flow,.13+.58*flow);

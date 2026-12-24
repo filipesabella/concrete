@@ -3,8 +3,10 @@ varying float balance;
 uniform float windowMeter;
 uniform sampler2D pixels, depths;
 uniform mat4 inverseProjection, cameraWorld, reflectionMatrix;
-uniform sampler2D reflection;
-uniform float level, poolLevel;
+uniform sampler2D reflection, terrace;
+uniform float level, poolLevel, terraceLevel, seconds;
+uniform bool raining;
+uniform vec4 shelter;
 vec3 bloom(float lod,vec2 span) {
   vec2 stepSize=exp2(lod)*span*.62;
   vec3 sum=vec3(0.);
@@ -26,18 +28,33 @@ void main() {
   vec4 scene=textureLod(pixels,coord,0.);
   vec3 color=scene.rgb;
   vec3 world=(cameraWorld*vec4(p,1.)).xyz;
-  if(scene.a<.999 && abs(world.z-level)<4. && cameraWorld[3].z>level) {
+  bool raised=terraceLevel>level && abs(world.z-terraceLevel)<4.;
+  float plane=raised ? terraceLevel : level;
+  float height=cameraWorld[3].z-plane;
+  vec2 footprint=fwidth(world.xy);
+  if(scene.a<.999 && abs(world.z-plane)<4. && height>0.) {
     vec4 reflected=reflectionMatrix*vec4(world.xy,level-poolLevel,1.);
-    vec2 uv=reflected.xy/reflected.w;
-    float facing=clamp((cameraWorld[3].z-level)/length(p),0.,1.);
+    // On the mirror plane itself the reflected camera reverses screen X.
+    vec2 uv=raised ? vec2(1.-coord.x,coord.y) : reflected.xy/reflected.w;
+    float facing=clamp(height/length(p),0.,1.);
     float fresnel=.035+.71*pow(1.-facing,5.);
     float fade=smoothstep(0.,.04,min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y)));
-    color=mix(color,textureLod(reflection,uv,.7).rgb,(1.-scene.a)*fresnel*fade);
+    bool covered=!raised && all(greaterThan(world.xy,shelter.xy)) && all(lessThan(world.xy,shelter.zw));
+    if(raining && !covered) {
+      vec2 ripple=rings(world.xy,seconds,max(footprint.x,footprint.y));
+      vec3 tilt=vec3(ripple,0.);
+      uv+=vec2(-dot(tilt,cameraWorld[0].xyz),dot(tilt,cameraWorld[1].xyz))*.085;
+      fresnel=clamp(fresnel+.04+dot(tilt,normalize(world-cameraWorld[3].xyz))*.24,0.,1.);
+    }
+    vec3 mirrored=raised ? textureLod(terrace,uv,.7).rgb : textureLod(reflection,uv,.7).rgb;
+    color=mix(color,mirrored,(1.-scene.a)*fresnel*fade);
   }
   float lod=max(1.,log2(1./(stepSize.y*130.)));
   vec3 glow=bloom(lod,stepSize)*.42+bloom(lod+1.6,stepSize)*.29+bloom(lod+3.,stepSize)*.18
            +bloom(lod+4.8,stepSize)*.11;
-  color+=glow*mix(.065,.02,windowMeter);
+  // When the window fills the view, keep the bloom from washing out
+  // the darker concrete around it as the exposure drops.
+  color+=glow*mix(.065,.02*min(1.,balance*balance),windowMeter);
   color*=1.-.55*dot(coord-.5,coord-.5);
   gl_FragColor = vec4(color*balance,1.);
   #include <tonemapping_fragment>

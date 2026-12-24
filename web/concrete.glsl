@@ -1,5 +1,8 @@
 // Project scans in world centimetres. Unreal's X points north (our Y).
 vec3 face=normalize(worldFace);
+#ifdef DOORS
+  vec3 spill=doorLight(place,face);
+#endif
 bool upright=abs(face.z)<.7;
 bool top=face.z>.7 && !piece;
 bool wall=upright && !piece;
@@ -106,10 +109,21 @@ if(wall) {
 bool sheltered=all(greaterThan(place.xy,shelterMin.xy)) && all(lessThan(place.xy,shelterMax.xy))
                && place.z<shelterMax.z-1.;
 bool falling=raining && !sheltered;
+// Buildings standing in the sea have their own waterline. The room's
+// floor height would leave a horizontal tide mark across every facade.
+bool offshore=raining && place.z-local.z-halfSize.z<seaLevel;
 float wet=falling ? (top ? .85 : piece ? mix(.35,.75,saturate(face.z)) : wall ? .1+.4*broad : 0.) : 0.;
 if(wall) {
   float rise=damp*(25.+150.*field(vec2(p.x/170.,0),side+59));
-  if(above> -20.) wet=max(wet,damp*saturate((rise-above)/45.+fine-.5));
+  float height=offshore ? place.z-seaLevel : above;
+  if(offshore) {
+    // Broad runoff crosses several pours and remains visible after the
+    // fine streaks have disappeared into the mist.
+    float runoff=field(p/vec2(125.,1150.),side+71);
+    wet=max(wet,smoothstep(.35,.8,runoff));
+    wet=max(wet,1.-smoothstep(0.,280.+180.*runoff,height));
+  }
+  if(height> -20.) wet=max(wet,damp*saturate((rise-height)/45.+fine-.5));
   else if(!staircase) wet=.9;
 }
 float puddle=0.;
@@ -118,6 +132,11 @@ if(top && !staircase) {
   float threshold=falling ? .47 : outside ? .52 : 1.-.4*damp;
   puddle=smoothstep(threshold,threshold+.035,lie);
   wet=max(wet,smoothstep(threshold-.12,threshold+.02,lie));
+  #ifdef DOORS
+    // The covered part of the threshold dries before the first step.
+    wet*=1.-spill.z;
+    puddle*=1.-spill.z;
+  #endif
 }
 tint*=mix(vec3(1),top ? vec3(.7,.695,.685) : vec3(.62,.615,.605),wet);
 roughnessFactor=mix(roughnessFactor*(1.-.4*wet),.04,puddle);

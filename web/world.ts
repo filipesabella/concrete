@@ -24,6 +24,7 @@ export type Scene = {
   bounds: Box
   feature?: Box
   space: Blocks
+  doorways: Box[]
   stairs: Blocks[]
 }
 

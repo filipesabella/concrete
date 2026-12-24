@@ -1,5 +1,6 @@
 import * as T from 'three'
 import postprocess from './post.glsl'
+import noise from './noise.glsl'
 import { RectAreaLightUniformsLib } from 'three/addons/lights/RectAreaLightUniformsLib.js'
 import { Reflector } from 'three/addons/objects/Reflector.js'
 import { casting, middle, size, temperature, vec, type Scans } from './materials.ts'
@@ -41,6 +42,8 @@ function columnLighting({ space, bounds }: Scene) {
   }
 }
 
+const panelOffset = 2
+
 function lightRoom(scene: T.Scene, lights: Glow[], bounds: Box, skylight: number) {
   const dims = size(bounds)
   const area = 2 * (dims.x * dims.y + dims.x * dims.z + dims.y * dims.z)
@@ -67,7 +70,7 @@ function lightRoom(scene: T.Scene, lights: Glow[], bounds: Box, skylight: number
   scene.add(new T.AmbientLight(ambient, ambientLevel / skylight))
   for (const g of lights) {
     const towards = vec(g.towards)
-    const centre = middle(g).addScaledVector(towards, 2)
+    const centre = middle(g).addScaledVector(towards, panelOffset)
     if (towards.lengthSq()) {
       const d = size(g)
       const width = towards.x ? d.y : d.x
@@ -135,10 +138,13 @@ function raise(
   light?: Lightmap
 ) {
   const kind = (f: number) => blocks.solid.filter((b) => b.finish === f)
+  const ocean = kind(finish.water).filter((b) => b.max[2] <= blocks.floor - 300)
+  const seaLevel = ocean.length ? Math.max(...ocean.map((b) => b.max[2])) : undefined
+  const concrete = kind(finish.concrete)
   const structure = boxes(
     scene,
-    kind(finish.concrete),
-    casting(scans, blocks, false, stair, seconds, light)
+    concrete,
+    casting(scans, blocks, false, stair, seconds, light, seaLevel)
   )
   // The atlas already includes the soft indoor shadows. Only sunlight
   // needs the renderer's shadow map on these surfaces.
@@ -157,17 +163,23 @@ function raise(
     const color = temperature(g).multiplyScalar(stair ? 1.6 : 14 + g.strength * 1.1)
     const panel = new T.Mesh(new T.BoxGeometry(), new T.MeshBasicMaterial({ color }))
     panel.position.copy(middle(g))
+    // Cover the sliver of the reveal behind the area light's emitting plane.
+    if (!stair && light?.shadedWindow) panel.position.addScaledVector(vec(g.towards), panelOffset)
     panel.scale.copy(size(g))
     scene.add(panel)
   }
-  const water = kind(finish.water)
-
   for (const [parts, sea] of [
-    [water.filter((b) => b.max[2] <= blocks.floor - 300), true],
+    [ocean, true],
     [kind(finish.fallingWater), false],
   ] as const) {
     if (!parts.length) continue
-    const material = movingWater(seconds, sea)
+    // The distant monoliths rise from the seabed at least as high as the
+    // room floor. Exclude the smaller supports below the stairs.
+    const towers =
+      sea && blocks.sky?.rain && seaLevel !== undefined
+        ? concrete.filter((b) => b.min[2] < seaLevel && b.max[2] >= blocks.floor)
+        : []
+    const material = movingWater(seconds, sea, blocks.sky, towers)
     for (const part of parts) {
       const mesh = new T.Mesh(new T.BoxGeometry(), material)
       mesh.position.copy(middle(part))
@@ -193,6 +205,8 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
   RectAreaLightUniformsLib.init()
   const gl = new T.WebGLRenderer({ canvas })
   const camera = new T.PerspectiveCamera(65, 1, 5, 220000)
+  // Reflected cameras stay on layer 0 so mirrors never render each other.
+  camera.layers.enable(1)
   gl.toneMapping = T.ACESFilmicToneMapping
   gl.shadowMap.enabled = true
   gl.shadowMap.type = T.PCFSoftShadowMap
@@ -219,7 +233,13 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
       uniforms: {
         pixels: { value: target.texture },
         windowMeter: { value: 0 },
+        rainMeter: { value: 0 },
         reflection: { value: null as T.Texture | null },
+        terrace: { value: null as T.Texture | null },
+        terraceLevel: { value: 0 },
+        raining: { value: false },
+        shelter: { value: new T.Vector4() },
+        seconds,
         reflectionMatrix: { value: new T.Matrix4() },
         cameraWorld: { value: camera.matrixWorld },
         level: { value: 0 },
@@ -229,7 +249,7 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
       },
       vertexShader: `
       uniform sampler2D pixels;
-      uniform float windowMeter;
+      uniform float windowMeter, rainMeter;
       varying vec2 coord;
       varying float balance;
       void main() {
@@ -237,7 +257,7 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
         // Turning from a dark colonnade towards the window can fill the
         // view with lit concrete. Meter the existing bloom mipmaps once
         // per screen vertex. Limit the window itself to a bright midtone.
-        if(windowMeter>0.) {
+        if(windowMeter+rainMeter>0.) {
           float lod=log2(float(textureSize(pixels,0).y)/7.);
           float meter=0.;
           for(int i=0;i<12;i++) for(int j=0;j<7;j++) {
@@ -246,12 +266,14 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
             meter+=log(.005+min(light,.35))/84.;
           }
           balance=mix(1.,clamp(pow(.091/exp(meter),1.55),.39,1.33),windowMeter);
+          // Adapt to wet walls when the bright sky has left the frame.
+          balance+=rainMeter*.86*(1.-smoothstep(.07,.14,exp(meter)));
         }
         coord = uv;
         gl_Position = vec4(position.xy,0.,1.);
       }
     `,
-      fragmentShader: postprocess,
+      fragmentShader: noise + postprocess,
     })
   )
   const screen = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1)
@@ -281,11 +303,13 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
       exposure = space.sky
         ? space.sky.dawn
           ? 1.34
-          : 0.54
+            : space.sky.rain
+              ? 0.7
+              : 0.54
         : gain * (1.28 + 1.15 * (1 - T.MathUtils.smoothstep(size(bounds).z, 270, 850)))
       light = bakeLight(gl, world, lights, lighting)
       drops = raise(scene, space, false, scans, seconds, light)
-      for (const stair of world.stairs) raise(scene, stair, true, scans, seconds)
+      for (const stair of world.stairs) raise(scene, stair, true, scans, seconds, light)
       // Share a single mirrored view between the pools and the floor 12 cm above.
       const water = space.solid.filter(
         (b) => b.finish === finish.water && b.max[2] > space.floor - 300
@@ -298,7 +322,25 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
       ).uniforms.textureMatrix.value
       uniforms.level.value = space.floor
       uniforms.poolLevel.value = mirror.position.z
+      mirror.layers.set(1)
       scene.add(mirror)
+      const rain = space.sky?.rain
+      uniforms.raining.value = !!rain
+      uniforms.terraceLevel.value = space.floor
+      uniforms.terrace.value = null
+      if (rain) {
+        const { min, max } = rain.shelter
+        uniforms.shelter.value.set(min[0], min[1], max[0], max[1])
+        // The slab sheltering the floor below is itself open to the rain.
+        // Its parapet and columns must be reflected about the slab's top.
+        if (max[2] > space.floor) {
+          const terrace = pools([], max[2], seconds, [])
+          terrace.layers.set(1)
+          uniforms.terrace.value = terrace.getRenderTarget().texture
+          uniforms.terraceLevel.value = max[2]
+          scene.add(terrace)
+        }
+      }
       if (!hdr) {
         for (const mesh of scene.children) {
           if (mesh instanceof Reflector) mesh.getRenderTarget().texture.type = T.UnsignedByteType
@@ -313,6 +355,7 @@ export function renderer(canvas: HTMLCanvasElement, scans: Scans) {
       camera.rotation.set(Math.PI / 2 + p.pitch, 0, -p.yaw, 'ZXY')
       dusk += (T.MathUtils.smoothstep(depth, 0, 250) - dusk) * Math.min(1, 2 * dt)
       post.material.uniforms.windowMeter.value = shadedWindow ? 1 - dusk : 0
+      post.material.uniforms.rainMeter.value = post.material.uniforms.raining.value ? 1 - dusk : 0
       gl.toneMappingExposure = T.MathUtils.lerp(exposure, 0.64, dusk)
       gl.setRenderTarget(target)
       gl.render(scene, camera)

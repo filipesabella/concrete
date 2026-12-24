@@ -185,11 +185,23 @@ void main() {
   float distanceToWindow=length(toWindow)/length(roomMax.xy-roomMin.xy);
   vec2 inset=centres[0].xy-clamp(centres[0].xy,roomMin.xy,roomMax.xy);
   vec2 outward=inset/max(1.,length(inset));
+  float facing=dot(face.xy,outward);
+  float depth=dot(toWindow-inset,outward);
   if(windowBeam) {
     float grazing=1.-smoothstep(.48,.60,abs(dot(normalize(toWindow),outward)));
     float gain=axisNormal.z==0. ? 1. : mix(.34,1.25,smoothstep(.03,.46,distanceToWindow));
     if(axisNormal.z>.5) gain*=.52;
+    // At the adjacent wall the grazing boost otherwise concentrates the
+    // light into a bright band just beyond the shadow of the window jamb.
+    if(axisNormal.z==0. && abs(facing)<.01)
+      gain*=mix(.43,1.,smoothstep(300.,750.,depth));
     visibility=windowVisibility(visibility)*gain*(1.+6.*grazing);
+  } else if(shadedWindow && depth<0. && abs(facing)<.01) {
+    // The full panel is visible inside the reveal, even where the last
+    // lightmap sample falls behind the emitter. Soften its direct glare.
+    float across=abs(dot(toWindow,abs(outward.yx)));
+    if(across<length(horizontal[0])*.5 && abs(origin.z-centres[0].z)<length(vertical[0])*.5)
+      visibility.x=.10;
   }
 #endif
   // Cosine-weighted hemisphere, preserving both short contact and longer
@@ -239,11 +251,25 @@ void main() {
     openness.y+=.35*spill*spill;
     if(onBoundary && axisNormal.z>.5)
       openness.y+=.38*(1.-smoothstep(.25,.8,distanceToWindow));
-    if(onBoundary && dot(face.xy,outward)<-.99) {
+    if(onBoundary && face.z==0. && facing<.99) {
       float edge=min(roomMax.z-origin.z,origin.z-roomMin.z);
-      openness.y+=2.4*spill*spill*smoothstep(0.,120.,edge);
+      // Fade the returning light into the same shadow on both sides
+      // of the junction. The reveal also lights the shaded side wall.
+      vec2 ends=min(origin.xy-roomMin.xy,roomMax.xy-origin.xy);
+      float along=dot(ends,abs(outward.yx));
+      float corner=along+depth;
+      float bounceLight=facing<-.99
+        ? 2.4*(1.-exp(-along/330.))
+        : 2.8*(1.-exp(-depth/25.))*exp(-depth/115.);
+      openness.y+=(bounceLight*smoothstep(0.,120.,edge)-.25*exp(-corner/24.))*spill*spill;
     }
     openness.y/=bounceRange;
+  }
+  // The final row measures light entering the stairs. Keep direct energy
+  // alongside the bounce instead of ambient occlusion for these samples.
+  if(int(gl_FragCoord.y)==textureSize(directMap,0).y-1) {
+    float direct=texelFetch(directMap,ivec2(gl_FragCoord.xy),0).b;
+    openness.x=min(1.,energyRange*direct*direct);
   }
 #endif
   gl_FragColor=vec4(visibility,openness);
