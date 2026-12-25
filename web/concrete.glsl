@@ -1,8 +1,5 @@
 // Project scans in world centimetres. Unreal's X points north (our Y).
 vec3 face=normalize(worldFace);
-#ifdef DOORS
-  vec3 spill=doorLight(place,face);
-#endif
 bool upright=abs(face.z)<.7;
 bool top=face.z>.7 && !piece;
 bool wall=upright && !piece;
@@ -52,18 +49,25 @@ slope.x*=flip;
 float broad=field(p/520.,side+11), fine=field(p/95.,side+23);
 float pixel=max(.01,max(fwidth(p.x),fwidth(p.y)));
 tint*=mix(.94,1.05,grain(cell,side+2000003))*(1.+(top ? .25 : .55)*((broad-.5)*.56+(fine-.5)*.28));
+// Under a grey sky nothing grazes a piece, so its tone has to vary more.
+float mottle=piece && outside ? field(p/16.,side+73)-.5 : 0.;
+if(piece && outside) tint*=1.+mottle*.36+(field(p/4.5,side+79)-.5)*.2;
 tint*=top ? .7 : piece ? .62 : mix(.9,1.07,grain(vec2(0,cell.y),side+4000037));
 tint*=mix(vec3(1.02,1,.965),vec3(.985,1,1.02),randoms.x);
+// The same scans come out slightly darker in Unreal.
+tint*=vec3(panels && !top ? .955 : .97,.984,.967);
 roughnessFactor=top ? .34+surface.g*.3 : .55+surface.g*.4;
-roughnessFactor+=(fine-.5)*(top ? .05 : .14);
+roughnessFactor+=(fine-.5)*(top ? .05 : .14)+mottle*.25;
 float occlusion=surface.r;
 if(top) {
   float wear=field(p/170.+broad*1.5,side+19);
   roughnessFactor+=(wear-.5)*.1;
+  tint*=mix(.96,1.03,smoothstep(.25,.75,wear));
   float line=field(p/420.+(fine-.5)*.12,side+29);
   float crack=saturate(.16/pixel+.5-abs(line-.5)/max(.00001,fwidth(line)));
   crack*=min(1.,.24/pixel)*smoothstep(.5,.62,blobs(p/240.,side+31));
   tint*=1.-.6*crack;
+  occlusion*=1.-.6*crack;
 } else if (!piece) slope-=slopeAt(p/130.,side+13)*.012;
 
 if(!piece) {
@@ -107,53 +111,22 @@ if(wall) {
 }
 
 float rainAmount=raining ? 1. : 0.;
-float shade=0.;
-vec2 toWall=min(place.xy-rainBounds.xy,rainBounds.zw-place.xy);
-float wallDistance=min(toWall.x,toWall.y);
-if(raining && shelterMax.z>shelterMin.z && place.z<=shelterMin.z+.1
-   && above>=-.1 && wallDistance>=-5.) {
-  // Only the free edge admits sky. The other three sides meet the walls.
-  vec2 low=mix(vec2(1e5),place.xy-shelterMin.xy,greaterThan(shelterMin.xy,rainBounds.xy));
-  vec2 high=mix(vec2(1e5),shelterMax.xy-place.xy,lessThan(shelterMax.xy,rainBounds.zw));
-  vec2 inset=min(low,high);
-  float depth=min(inset.x,inset.y);
-  // The farther below the slab, the more gradually the sky disappears.
-  float spread=42.+.65*(shelterMin.z-place.z);
-  shade=.5+.5*depth/sqrt(depth*depth+spread*spread);
-  float fringe=depth+(broad-.5)*95.+(fine-.5)*35.;
-  rainAmount=1.-smoothstep(-65.,95.,fringe);
-}
-// Buildings standing in the sea have their own waterline. The room's
-// floor height would leave a horizontal tide mark across every facade.
-bool offshore=raining && place.z-local.z-halfSize.z<seaLevel;
+if(raining && all(greaterThan(place,vec3(shelterMin.xy,-1e5))) && all(lessThan(place,shelterMax-vec3(0.,0.,1.))))
+  rainAmount=0.;
 float wet=rainAmount*(top ? .85 : piece ? mix(.35,.75,saturate(face.z)) : wall ? .1+.4*broad : 0.);
 if(wall) {
   float rise=damp*(25.+150.*field(vec2(p.x/170.,0),side+59));
-  float height=offshore ? place.z-seaLevel : above;
-  if(offshore) {
-    // Broad runoff crosses several pours and remains visible after the
-    // fine streaks have disappeared into the mist.
-    float runoff=field(p/vec2(125.,1150.),side+71);
-    wet=max(wet,smoothstep(.35,.8,runoff));
-    wet=max(wet,1.-smoothstep(0.,280.+180.*runoff,height));
-  }
-  if(height> -20.) wet=max(wet,damp*saturate((rise-height)/45.+fine-.5));
+  if(above> -20.) wet=max(wet,damp*saturate((rise-above)/45.+fine-.5));
   else if(!staircase) wet=.9;
 }
-float puddle=0.;
+// How much of the reflection comes from a mirror image instead.
+float puddle=0., mirrored=0.;
 if(top && !staircase) {
   float lie=field(p/330.,side+61)+(surface.b-.5)*.05;
   float threshold=outside ? .52-.05*rainAmount : 1.-.4*damp;
   puddle=smoothstep(threshold,threshold+.035,lie);
-  // At grazing angles a reflection texel can straddle the wall and
-  // pick up sky beyond it. Keep a damp contact strip at the perimeter.
-  if(raining && abs(above)<.5) puddle*=smoothstep(0.,28.,wallDistance);
+  if(min(abs(place.z-floorLevel),abs(place.z-deck))<4.) mirrored=puddle;
   wet=max(wet,smoothstep(threshold-.12,threshold+.02,lie));
-  #ifdef DOORS
-    // The covered part of the threshold dries before the first step.
-    wet*=1.-spill.z;
-    puddle*=1.-spill.z;
-  #endif
 }
 tint*=mix(vec3(1),top ? vec3(.7,.695,.685) : vec3(.62,.615,.605),wet);
 roughnessFactor=mix(roughnessFactor*(1.-.4*wet),.04,puddle);
@@ -172,4 +145,4 @@ if(chamfer>.5) {
   roughnessFactor=mix(roughnessFactor,.85,amount*.7);
 }
 normal=mat3(viewMatrix)*castNormal;
-diffuseColor.rgb=tint*mix(.3,1.,occlusion);
+diffuseColor.rgb=tint;

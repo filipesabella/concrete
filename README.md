@@ -41,11 +41,12 @@ xdg-open build/concrete.html
 The build embeds the generator, shaders and twelve concrete scans at up to 2048 pixels
 wide. It reads the scans directly from `unreal/Art`, so it needs no Unreal installation.
 
-On entering a room, WebGL computes soft shadows and one diffuse bounce from the
-indoor lights, or sky visibility outdoors. Pools and puddles share a mirrored view.
+On entering a room, WebGL traces soft shadows and three diffuse bounces of the lamps,
+sun and sky. It times the first room, and a slow machine gets a coarser result.
+Pools and puddles share a mirrored view.
 The materials use the same world coordinates and noise as the Unreal shaders.
-Lighting and exposure approximate the original and can differ, especially in
-stairwells and near bright openings.
+Light, fog and exposure follow the Unreal version's units and camera. Small
+differences remain, mostly close to lamps and on walls lit only by reflected light.
 
 Append options to the file address to reproduce a walk or inspect a view.
 

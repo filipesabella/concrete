@@ -1,276 +1,348 @@
-varying vec3 pointOnFace, axisNormal;
-varying vec4 faceLimits;
-vec3 origin,face;
-uniform highp sampler2D boxes;
-uniform vec4 ball;
-#if EMITTERS > 0
-uniform bool bounce, shadedSkylight, shadedWindow;
-uniform float bounceRange;
-uniform vec3 roomMin, roomMax;
-uniform highp sampler2D faceTable, directMap;
-uniform float radiance[EMITTERS];
-uniform vec3 centres[EMITTERS], horizontal[EMITTERS], vertical[EMITTERS];
-// Square-root encoding keeps dim values precise without clipping the strip
-// of floor immediately below a bright opening.
-const float energyRange=24.;
-#endif
+// Path-traced light in one atlas. Every side of every block owns a rectangle.
+// DIRECT traces shadow rays towards the emitters, GATHER adds one bounce,
+// and SMOOTH removes the noise without mixing neighbouring sides.
+precision highp float;
+precision highp int;
+flat in int block;
+flat in ivec2 facing;   // axis, positive side
+in vec2 spot;
+uniform highp sampler2D faceTable, nodes, emitters;
+uniform vec4 ball, ballRect;
+uniform int blockCount, nodeCount, emitterCount, ownRays;
+uniform vec3 sunlight, seaColor;
+uniform float seconds;
 
-int hit;
-// Slab intersections, in units of the segment to the sample.
-float trace(vec3 ray, float reach, bool anyHit) {
-  hit=-1;
-  vec3 inv = 1. / (ray + vec3(.00001));
-  for (int i=0; i<textureSize(boxes,0).y; ++i) {
-    vec3 a = (texelFetch(boxes,ivec2(0,i),0).xyz - origin)*inv;
-    vec3 b = (texelFetch(boxes,ivec2(1,i),0).xyz - origin)*inv;
-    vec3 lo=min(a,b), hi=max(a,b);
-    float entry=max(max(lo.x,lo.y),lo.z);
-    float leave=min(min(hi.x,hi.y),hi.z);
-    if (entry>0. && entry<reach && entry<leave) {
-      hit=i;
-      reach=entry;
-      if (anyHit) break;
-    }
+const float pi=3.14159265;
+
+vec3 axisOf(int k) { return vec3(k==0,k==1,k==2); }
+
+struct Surfel { vec3 p, n, u, v; };
+Surfel surfelAt(vec2 st) {
+  Surfel s;
+  if(block>=blockCount) {
+    float around=(st.x-.5)*2.*pi, polar=st.y*pi;
+    s.n=vec3(cos(around)*sin(polar),sin(around)*sin(polar),cos(polar));
+    s.p=ball.xyz+s.n*ball.w;
+    s.u=vec3(-sin(around),cos(around),0.);
+    s.v=cross(s.n,s.u);
+    return s;
   }
-  if (ball.w>0.) {
-    vec3 d=ball.xyz-origin;
-    float t=clamp(dot(d,ray)/dot(ray,ray),0.,reach);
-    if (length(d-ray*t)<ball.w) { hit=-1; reach=t; }
-  }
-  return reach;
+  vec3 low=texelFetch(faceTable,ivec2(6,block),0).xyz, high=texelFetch(faceTable,ivec2(7,block),0).xyz;
+  int k=facing.x;
+  s.u=axisOf((k+1)%3);
+  s.v=axisOf((k+2)%3);
+  s.n=axisOf(k)*(facing.y==1 ? 1. : -1.);
+  s.p=mix(low,high,s.u*st.x+s.v*st.y+axisOf(k)*float(facing.y));
+  return s;
 }
 
-#if EMITTERS > 0
-// Resolve the struck surface in the same atlas the room samples at run time.
-float reflected(vec3 point) {
-  if(hit<0) return 0.;
-  vec4 a=texelFetch(boxes,ivec2(0,hit),0);
-  if(a.w<0.) return 0.;
-  vec3 b=texelFetch(boxes,ivec2(1,hit),0).xyz;
-  vec3 uv=clamp((point-a.xyz)/max(b-a.xyz,vec3(.01)),0.,1.);
-  vec3 edge=abs(uv-.5);
-  int axis=edge.x>max(edge.z,edge.y) ? 0 : edge.y>edge.z ? 1 : 2;
-  int side=axis*2+int(uv[axis]>.5);
-  vec4 rect=texelFetch(faceTable,ivec2(side,int(a.w)),0);
-  if(rect.x==0.) return 0.;
-  vec2 st=rect.xy+rect.zw*(axis==0 ? uv.yz : axis==1 ? uv.xz : uv.xy);
-  float energy=textureLod(directMap,st/vec2(textureSize(directMap,0)),0.).b;
-  return energyRange*energy*energy;
-}
-
-vec4 illuminate(float phase, int samples, bool windowBeam) {
-  vec2 visibility=vec2(1.);
-  float energy=0.;
-  for (int j=0; j<EMITTERS; ++j) {
-    vec3 delta = centres[j]-origin;
-    vec3 u=horizontal[j], v=vertical[j];
-    // A pendant shines in all directions. Sample its 36 cm silhouette
-    // perpendicular to the line of sight, using the point light's intensity.
-    bool pendant=dot(u,u)==0.;
-    if (pendant) {
-      vec3 n=normalize(delta);
-      u=normalize(cross(n,abs(n.x)<.8 ? vec3(1,0,0) : vec3(0,1,0)))*36.;
-      v=cross(n,u);
-    }
-    // The light emits along local -Z. Cull receivers behind the panel.
-    if (dot(delta,cross(u,v))<=0.) {
-      visibility[j]=0.;
-      continue;
-    }
-    if (dot(u,u)>dot(v,v)) {vec3 t=u; u=v; v=t;}
-    // A recessed window emits mostly from the back, with a smaller diffuse
-    // contribution from the lit sides of the opening. Keep the beam on the
-    // ceiling and allow some spill onto the walls at grazing angles.
-    vec3 inset=clamp(centres[j],roomMin,roomMax)-centres[j];
-    float recess=length(inset.xy);
-    float side=recess>0. && !pendant ? abs(dot(face.xy,vec2(-inset.y,inset.x)))/recess : 0.;
-    float total=0., lit=0.;
-    for (int i=0; i<samples; ++i) {
-      // Stratify the long dimension so a narrow opening survives at a distance.
-      vec2 uv=vec2(fract(float(i)*.618034+phase),(float(i)+phase)/float(samples))-.5;
-      vec3 ray=delta+u*uv.x+v*uv.y;
-      float w=max(0.,dot(face,ray))/pow(max(1.,dot(ray,ray)),2.);
-      total+=w;
-      if(!windowBeam && i%4==0) ray+=inset*side*.94;
-      if(w>0. && trace(ray,1.,true)==1.) lit+=w;
-    }
-    visibility[j]=total>0.?lit/total:0.;
-    // At grazing incidence more of the window's light is diffuse.
-    visibility[j]*=1.-.49*side;
-    float projected=pendant ? length(delta) : abs(dot(delta,cross(u,v)));
-    energy+=lit*projected*radiance[j]/(float(samples)*3.141593);
+// Water casts no shadow. It is marked by a leaf number above 10000.
+bool occluded(vec3 o,vec3 d,float reach) {
+  vec3 inv=1./(d+vec3(1e-7));
+  for(int i=0;i<nodeCount;) {
+    vec4 a=texelFetch(nodes,ivec2(i,0),0), b=texelFetch(nodes,ivec2(i,1),0);
+    vec3 s=(a.xyz-o)*inv, t=(b.xyz-o)*inv, lo=min(s,t), hi=max(s,t);
+    float near=max(max(lo.x,lo.y),lo.z), far=min(min(hi.x,hi.y),hi.z);
+    bool hit=near<=far && far>0. && near<reach;
+    if(hit && a.w>=0. && a.w<9999.) return true;
+    i=hit ? i+1 : int(b.w);
   }
-  return vec4(visibility,sqrt(min(1.,energy/energyRange)),1.);
-}
-
-// Recessed openings leave very few visible samples near the beam edge.
-// Filter in square-root space so the bright centre doesn't wash out
-// that edge. Stay within this face even at the wall/ceiling junction.
-vec2 windowVisibility(vec2 centre) {
-  // Symmetric binomial weights, summing to 64 along each axis.
-  const float wide[4]=float[4](20.,15.,6.,1.);
-  const float narrow[4]=float[4](24.,16.,4.,0.);
-  int radius=shadedWindow ? 2 : 3;
-  vec2 filtered=vec2(0.);
-  for(int i=-radius;i<=radius;i++) for(int j=-radius;j<=radius;j++) {
-    vec2 q=clamp(gl_FragCoord.xy+vec2(i,j),faceLimits.xy,faceLimits.zw);
-    float weight=shadedWindow ? narrow[abs(i)]*narrow[abs(j)] : wide[abs(i)]*wide[abs(j)];
-    vec4 tap=texelFetch(directMap,ivec2(q),0);
-    // Texels buried in columns carry no lighting. Extend the visible face
-    // across them to avoid a dark rim where the beam meets a column.
-    filtered+=weight/4096.*sqrt(shadedWindow && tap.a==0. ? centre : tap.rg);
+  if(ball.w>0.) {
+    vec3 c=ball.xyz-o;
+    float along=dot(c,d);
+    float gap=ball.w*ball.w-dot(c,c)+along*along;
+    if(gap>0. && along-sqrt(gap)>0. && along-sqrt(gap)<reach) return true;
   }
-  return filtered*filtered;
+  return false;
 }
-#endif
+// The nearest block along a ray: its number, or -1, or blockCount for the ball.
+int nearest(vec3 o,vec3 d,out float best) {
+  vec3 inv=1./(d+vec3(1e-7));
+  int found=-1;
+  best=1e9;
+  for(int i=0;i<nodeCount;) {
+    vec4 a=texelFetch(nodes,ivec2(i,0),0), b=texelFetch(nodes,ivec2(i,1),0);
+    vec3 s=(a.xyz-o)*inv, t=(b.xyz-o)*inv, lo=min(s,t), hi=max(s,t);
+    float near=max(max(lo.x,lo.y),lo.z), far=min(min(hi.x,hi.y),hi.z);
+    bool hit=near<=far && far>0. && near<best;
+    if(hit && a.w>=0. && near>0.) { best=near; found=int(a.w)%10000; }
+    i=hit ? i+1 : int(b.w);
+  }
+  if(ball.w>0.) {
+    vec3 c=ball.xyz-o;
+    float along=dot(c,d), gap=ball.w*ball.w-dot(c,c)+along*along;
+    float t=gap>0. ? along-sqrt(gap) : -1.;
+    if(t>0. && t<best) { best=t; found=blockCount; }
+  }
+  return found;
+}
+bool buried(vec3 p) {
+  for(int i=0;i<nodeCount;) {
+    vec4 a=texelFetch(nodes,ivec2(i,0),0), b=texelFetch(nodes,ivec2(i,1),0);
+    bool within=all(greaterThan(p,a.xyz)) && all(lessThan(p,b.xyz));
+    if(within && a.w>=0. && a.w<9999.) return true;
+    i=within ? i+1 : int(b.w);
+  }
+  return false;
+}
 
+vec2 scatter(int i,vec2 shift) {
+  return fract(shift+float(i+1)*vec2(.7548776662,.5698402910));
+}
+vec2 noiseAt(vec2 q) {
+  uvec2 h=uvec2(q)*uvec2(1597334677u,3812015801u);
+  uint n=(h.x^h.y)*1597334677u;
+  n^=n>>15;
+  return vec2(n&65535u,(n*2246822519u)>>16)/65536.;
+}
+
+// A step's top lies partly under the next step. Where the centre of a texel
+// is covered, look for an open point elsewhere in the texel.
+bool openPoint(out Surfel s,out vec3 p) {
+  vec2 texel=vec2(dFdx(spot.x),dFdy(spot.y));
+  for(int i=0;i<9;i++) {
+    s=surfelAt(i==0 ? spot : spot+(scatter(i,vec2(0.))-.5)*texel);
+    p=s.p+s.n*.6;
+    if(!buried(p)) return true;
+  }
+  return false;
+}
+
+#ifdef DIRECT
+layout(location=0) out vec4 shadows;   // two own lights, sun, valid
+layout(location=1) out vec4 crossed;   // light of the neighbouring spaces
+layout(location=2) out vec4 total;     // every direct light together
+layout(location=3) out vec4 slanted;   // which way the crossed light leans, 0 to 1,
+                                       // and how open the nearest half metre is
 void main() {
-  origin=pointOnFace;
-  face=axisNormal;
-  if (dot(face,face)<.5) {
-    float azimuth=origin.x*6.283185, polar=(1.-origin.y)*3.141593;
-    face=vec3(-cos(azimuth)*sin(polar),cos(polar),sin(azimuth)*sin(polar));
-    origin=ball.xyz+(ball.w+.5)*face;
-  }
-#if EMITTERS > 0
-  // The floor, ceiling and walls overlap at the room boundary. Extend the
-  // interior lighting through that overlap so filtering never pulls black
-  // texels from behind the wall into the last visible strip.
-  vec3 boundary=mix(roomMax,roomMin,greaterThan(axisNormal,vec3(0)));
-  bool onBoundary=abs(dot(origin-boundary,axisNormal)-.5)<.1;
-  if (onBoundary) {
-    origin=clamp(origin,roomMin+.5,roomMax-.5);
-  }
-#endif
-  // A cut face buried inside a neighbouring slab must not leak light
-  // through the shared edge when multisampling.
-  for(int i=0;i<textureSize(boxes,0).y;i++) {
-    vec3 a=texelFetch(boxes,ivec2(0,i),0).xyz;
-    vec3 b=texelFetch(boxes,ivec2(1,i),0).xyz;
-    if(all(greaterThan(origin,a)) && all(lessThan(origin,b))) {
-      gl_FragColor=vec4(0.);
-      return;
+  Surfel s;
+  vec3 p;
+  shadows=crossed=total=slanted=vec4(0.);
+  if(!openPoint(s,p)) return;
+  shadows.a=crossed.a=total.a=1.;
+  vec2 slant=vec2(0.);
+  float slantShare=1e-6;
+  int group=block>=blockCount ? 0 : int(texelFetch(faceTable,ivec2(8,block),0).x);
+  vec2 shift=noiseAt(gl_FragCoord.xy);
+  for(int e=0;e<emitterCount;e++) {
+    vec4 centre=texelFetch(emitters,ivec2(0,e),0), color=texelFetch(emitters,ivec2(3,e),0);
+    vec4 u4=texelFetch(emitters,ivec2(1,e),0);
+    vec3 u=u4.xyz, v=texelFetch(emitters,ivec2(2,e),0).xyz;
+    bool own=int(color.w)==group, lamp=centre.w>0.;
+    float area=lamp ? 1. : 4.*length(u)*length(v);
+    vec3 back=lamp ? vec3(0.) : normalize(cross(u,v));
+    vec3 way=centre.xyz-p;
+    float d2=dot(way,way);
+    float brightest=max(color.r,max(color.g,color.b));
+    // Skip what could not add a visible amount.
+    if(!own && brightest*area/max(d2-dot(u,u)-dot(v,v),1.)<8e-4) continue;
+    if(lamp) {
+      vec3 toward=normalize(way);
+      u=normalize(abs(toward.z)<.9 ? cross(toward,vec3(0,0,1)) : cross(toward,vec3(1,0,0)))*centre.w;
+      v=cross(toward,u);
+    }
+    int count=own ? ownRays : CROSS_RAYS;
+    // Like Unreal, a shadow is the hidden share of the light's solid angle,
+    // whatever angle the light arrives at.
+    float seen=0., whole=0., arriving=0.;
+    vec2 lean=vec2(0.);
+    for(int i=0;i<count;i++) {
+      vec2 r=scatter(i,shift);
+      vec2 q=lamp ? sqrt(r.x)*vec2(cos(r.y*2.*pi),sin(r.y*2.*pi)) : r*2.-1.;
+      vec3 l=centre.xyz+u*q.x+v*q.y-p;
+      float d=length(l);
+      l/=d;
+      float weight=(lamp ? 1. : max(0.,dot(l,back)))/max(d*d,16.);
+      if(weight<=0.) continue;
+      whole+=weight;
+      float up=dot(s.n,l);
+      arriving+=weight*max(0.,up);
+      if(up>0. && !occluded(p,l,d)) {
+        seen+=weight;
+        lean+=weight*vec2(dot(l,s.u),dot(l,s.v));
+      }
+    }
+    float fade=1.-d2*d2/1e16;
+    float part=whole>0. ? seen/whole : 0.;
+    vec3 light=color.rgb*(area*arriving*part/float(count)*max(0.,fade)*max(0.,fade));
+    total.rgb+=light;
+    if(own) shadows.rg+=part*vec2(u4.w<.5,u4.w>.5);
+    else {
+      crossed.rgb+=light;
+      if(seen>0.) {
+        // The lean is relative to the light that arrives square to the surface.
+        float bright=dot(light,vec3(.2126,.7152,.0722));
+        slant+=bright*lean/max(arriving*part,1e-9);
+        slantShare+=bright;
+      }
     }
   }
-  vec2 visibility=vec2(1.);
-  float phase=fract(52.982 * fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))));
-#if EMITTERS > 0
-  bool skylitFloor=shadedSkylight && onBoundary && axisNormal.z>.5;
-  bool windowBeam=shadedWindow && onBoundary;
-  if (!bounce) {
-    // Sample the same points on the skylight across the floor so neighbouring
-    // texels agree on the column's silhouette. Finer strata keep the soft
-    // edge from stepping as more of the opening comes into view.
-    int rays=skylitFloor ? 144 : windowBeam ? 96 : 48;
-    gl_FragColor=illuminate(skylitFloor || windowBeam ? .5 : phase, rays, windowBeam);
-    return;
-  }
-  visibility=texelFetch(directMap,ivec2(gl_FragCoord.xy),0).rg;
-  // Columns split the skylight into narrow slivers on perimeter walls.
-  // Filter those shadows without softening the floor or the columns.
-  bool skylitWall=shadedSkylight && onBoundary && axisNormal.z==0.;
-  bvec2 window=bvec2(false);
-  if(onBoundary && axisNormal.z<-.5 && !shadedWindow) {
-    for(int j=0;j<EMITTERS;j++) {
-      vec2 p=centres[j].xy;
-      window[j]=any(notEqual(p,clamp(p,roomMin.xy,roomMax.xy)));
+  if(sunlight.r>0. && dot(s.n,airSun)>0.) {
+    vec3 side=normalize(cross(airSun,vec3(0,0,1))), up=cross(side,airSun);
+    for(int i=0;i<SUN_RAYS;i++) {
+      vec2 r=scatter(i,shift);
+      vec2 q=.0131*sqrt(r.x)*vec2(cos(r.y*2.*pi),sin(r.y*2.*pi));
+      if(!occluded(p,normalize(airSun+side*q.x+up*q.y),1e7)) shadows.b+=1./float(SUN_RAYS);
     }
+    total.rgb+=sunlight*dot(s.n,airSun)*shadows.b;
   }
-  if(skylitWall) visibility=windowVisibility(visibility)*.94;
-  else if(any(window)) visibility=mix(visibility,windowVisibility(visibility),window);
-  // A single tall window projects the same narrow beam across the floor,
-  // ceiling and far wall. Preserve slivers seen obliquely through the
-  // recess while compressing highlights immediately under the opening.
-  vec2 toWindow=centres[0].xy-origin.xy;
-  float distanceToWindow=length(toWindow)/length(roomMax.xy-roomMin.xy);
-  vec2 inset=centres[0].xy-clamp(centres[0].xy,roomMin.xy,roomMax.xy);
-  vec2 outward=inset/max(1.,length(inset));
-  float facing=dot(face.xy,outward);
-  float depth=dot(toWindow-inset,outward);
-  if(windowBeam) {
-    float grazing=1.-smoothstep(.48,.60,abs(dot(normalize(toWindow),outward)));
-    float gain=axisNormal.z==0. ? 1. : mix(.34,1.25,smoothstep(.03,.46,distanceToWindow));
-    if(axisNormal.z>.5) gain*=.52;
-    // At the adjacent wall the grazing boost otherwise concentrates the
-    // light into a bright band just beyond the shadow of the window jamb.
-    if(axisNormal.z==0. && abs(facing)<.01)
-      gain*=mix(.43,1.,smoothstep(300.,750.,depth));
-    visibility=windowVisibility(visibility)*gain*(1.+6.*grazing);
-  } else if(shadedWindow && depth<0. && abs(facing)<.01) {
-    // The full panel is visible inside the reveal, even where the last
-    // lightmap sample falls behind the emitter. Soften its direct glare.
-    float across=abs(dot(toWindow,abs(outward.yx)));
-    if(across<length(horizontal[0])*.5 && abs(origin.z-centres[0].z)<length(vertical[0])*.5)
-      visibility.x=.10;
+  // Rays of evenly spread lengths make near walls count more than far ones.
+  float free=0.;
+  for(int i=0;i<CORNER_RAYS;i++) {
+    vec2 r=scatter(i,shift), q=sqrt(r.x)*vec2(cos(r.y*2.*pi),sin(r.y*2.*pi));
+    float reach=50.*fract(shift.x+float(i)*.6180339887);
+    if(!occluded(p,s.u*q.x+s.v*q.y+s.n*sqrt(1.-r.x),reach)) free+=1./float(CORNER_RAYS);
   }
-#endif
-  // Cosine-weighted hemisphere, preserving both short contact and longer
-  // distances. An overhang receives less sky than an exposed roof.
-  vec3 tangent=abs(face.x)>.5 ? vec3(0,1,0) : vec3(1,0,0);
-  vec3 bitangent=normalize(cross(face,tangent));
-  tangent=cross(bitangent,face);
-  vec2 openness=vec2(0.);
-#if EMITTERS > 0
-  float reach=length(roomMax-roomMin)+200.;
-  // Reduce noise in the dim bounce just outside a window's beam.
-  int samples=any(window) || windowBeam ? 96 : 32;
-  // A few rays hitting bright concrete under the skylight can dominate
-  // the bounce on an otherwise dim wall. Limit each ray before averaging.
-  float bounceLimit=skylitWall ? .35 : shadedWindow ? 2. : energyRange;
-#else
-  float reach=3000.;
-  const int samples=20;
-#endif
-  for(int i=0;i<samples;i++) {
-    float a=6.283185*(float(i)*.618034+phase);
-    float r=(float(i)+.5)/float(samples);
-    vec3 ray=face*sqrt(1.-r)+(cos(a)*tangent+sin(a)*bitangent)*sqrt(r);
-    float d=trace(ray,reach,false);
-#if EMITTERS > 0
-    // Measure the fraction of the room visible to the diffuse fill. Use a
-    // broad radius so a corner darkens gradually, even in a very tall room.
-    openness.x+=smoothstep(0.,min(reach*.17,roomMax.z-roomMin.z),d);
-    openness.y+=min(reflected(origin+d*ray),bounceLimit);
-#else
-    openness.x+=d/(d+95.);
-    openness.y+=smoothstep(0.,1400.,d)*max(0.,ray.z);
-#endif
-  }
-  openness/=float(samples);
-#if EMITTERS > 0
-  // Approximate light from further bounces where a column screens the
-  // main skylight. Keep the directly lit floor at its original exposure.
-  if(skylitFloor)
-    openness.y+=.21*(1.-visibility.x);
-  if(shadedWindow) {
-    // The columns screen the far end from diffuse light. Most of the
-    // returning light falls on the wall around the opening and the floor.
-    float farEnd=smoothstep(.34,.80,distanceToWindow);
-    float spill=1.-smoothstep(0.,.48,distanceToWindow);
-    openness*=1.-vec2(1.,.6)*farEnd;
-    openness.y+=.35*spill*spill;
-    if(onBoundary && axisNormal.z>.5)
-      openness.y+=.38*(1.-smoothstep(.25,.8,distanceToWindow));
-    if(onBoundary && face.z==0. && facing<.99) {
-      float edge=min(roomMax.z-origin.z,origin.z-roomMin.z);
-      // Fade the returning light into the same shadow on both sides
-      // of the junction. The reveal also lights the shaded side wall.
-      vec2 ends=min(origin.xy-roomMin.xy,roomMax.xy-origin.xy);
-      float along=dot(ends,abs(outward.yx));
-      float corner=along+depth;
-      float bounceLight=facing<-.99
-        ? 2.4*(1.-exp(-along/330.))
-        : 2.8*(1.-exp(-depth/25.))*exp(-depth/115.);
-      openness.y+=(bounceLight*smoothstep(0.,120.,edge)-.25*exp(-corner/24.))*spill*spill;
-    }
-    openness.y/=bounceRange;
-  }
-  // The final row measures light entering the stairs. Keep direct energy
-  // alongside the bounce instead of ambient occlusion for these samples.
-  if(int(gl_FragCoord.y)==textureSize(directMap,0).y-1) {
-    float direct=texelFetch(directMap,ivec2(gl_FragCoord.xy),0).b;
-    openness.x=min(1.,energyRange*direct*direct);
-  }
-#endif
-  gl_FragColor=vec4(visibility,openness);
+  slanted=vec4(clamp(slant/slantShare/4.,-1.,1.)*.5+.5,free,1.);
 }
+#endif
+
+#ifdef GATHER
+uniform sampler2D direct, shadowed, bounced, ltcShape, ltcScale;
+uniform bool first;
+layout(location=0) out vec4 light;
+layout(location=1) out vec4 bent;      // which way the light leans, 0 to 1
+layout(location=2) out vec4 skimming;  // light arriving low from u, -u, v and -v, as
+                                       // a quarter of its ratio to the average
+
+// The mean colour of the concrete, relative to its green.
+const vec3 warmth=vec3(1.015,1.,.93);
+
+vec3 stored(vec4 rect,vec2 st) {
+  vec2 full=vec2(textureSize(direct,0)), part=vec2(textureSize(bounced,0));
+  vec2 q=(rect.xy+st*rect.zw)/full;
+  vec4 a=textureLod(direct,clamp(q,(rect.xy+.5)/full,(rect.xy+rect.zw-.5)/full),0.);
+  vec4 b=first ? vec4(0.) : textureLod(bounced,clamp(q,rect.xy/full+.5/part,(rect.xy+rect.zw)/full-.5/part),0.);
+  return a.rgb+b.rgb;
+}
+// What a rough surface mirrors of its own lights. It carries light far along
+// floors. As in Unreal, only the last bounce before the eye has it.
+vec3 sheen(int row,vec4 rect,vec2 st,vec3 p,vec3 n,vec3 view) {
+  vec4 owner=texelFetch(faceTable,ivec2(8,row),0);
+  vec2 full=vec2(textureSize(shadowed,0));
+  vec2 open=textureLod(shadowed,clamp(rect.xy+st*rect.zw,rect.xy+.5,rect.xy+rect.zw-.5)/full,0.).rg;
+  float rough=n.z>.5 ? owner.w : .8;
+  vec2 uv=LTC_Uv(n,view,rough);
+  vec4 shape=textureLod(ltcShape,uv,0.);
+  vec2 amount=textureLod(ltcScale,uv,0.).xy;
+  mat3 inverse=mat3(vec3(shape.x,0.,shape.y),vec3(0.,1.,0.),vec3(shape.z,0.,shape.w));
+  vec3 sum=vec3(0.);
+  for(int i=0;i<int(owner.z);i++) {
+    int e=int(owner.y)+i;
+    vec4 centre=texelFetch(emitters,ivec2(0,e),0);
+    if(centre.w>0. || open[i]<=0.) continue;
+    vec3 u=texelFetch(emitters,ivec2(1,e),0).xyz, v=texelFetch(emitters,ivec2(2,e),0).xyz;
+    vec3 corners[4];
+    corners[0]=centre.xyz+u-v;
+    corners[1]=centre.xyz-u-v;
+    corners[2]=centre.xyz-u+v;
+    corners[3]=centre.xyz+u+v;
+    sum+=texelFetch(emitters,ivec2(3,e),0).rgb*open[i]*LTC_Evaluate(n,view,p,inverse,corners);
+  }
+  return sum*mix(amount.y,amount.x,.04);
+}
+vec3 radiance(vec3 o,vec3 d) {
+  float t;
+  int hit=nearest(o,d,t);
+  if(hit<0) return air.x>0. ? skyAt(o,d,0.) : vec3(0.);
+  vec3 p=o+d*t;
+  if(hit==blockCount) {
+    vec3 n=(p-ball.xyz)/ball.w;
+    vec2 st=vec2(atan(n.y,n.x)/(2.*pi)+.5,acos(clamp(n.z,-1.,1.))/pi);
+    return stored(ballRect,st)*.2/pi;
+  }
+  vec4 low=texelFetch(faceTable,ivec2(6,hit),0), high=texelFetch(faceTable,ivec2(7,hit),0);
+  vec3 span=max(high.xyz-low.xyz,vec3(.01)), at=(p-low.xyz)/span;
+  vec3 gap=min(abs(p-low.xyz),abs(p-high.xyz));
+  int k=gap.x<gap.y && gap.x<gap.z ? 0 : gap.y<gap.z ? 1 : 2;
+  bool positive=d[k]<0.;
+  vec4 rect=texelFetch(faceTable,ivec2(k*2+int(positive),hit),0);
+  float albedo=k==2 && positive ? low.w : high.w;
+  vec3 color=seaColor;
+  if(rect.z>0.) {
+    vec2 st=vec2(at[(k+1)%3],at[(k+2)%3]);
+    color=stored(rect,st)*albedo*warmth/pi;
+    #if SHEEN
+      color+=sheen(hit,rect,st,p,axisOf(k)*(positive ? 1. : -1.),-d);
+    #endif
+  }
+  return fogged(color,o,p);
+}
+void main() {
+  Surfel s;
+  vec3 p;
+  light=bent=skimming=vec4(0.);
+  if(!openPoint(s,p)) return;
+  vec2 shift=noiseAt(gl_FragCoord.xy+vec2(first ? 7 : 131,17));
+  vec2 lean=vec2(0.);
+  vec4 low=vec4(0.), lowShare=vec4(0.);
+  for(int i=0;i<RAYS;i++) {
+    vec2 r=scatter(i,shift);
+    vec2 q=sqrt(r.x)*vec2(cos(r.y*2.*pi),sin(r.y*2.*pi));
+    float z=sqrt(max(1e-4,1.-r.x));
+    vec3 c=radiance(p,normalize(s.u*q.x+s.v*q.y+s.n*z));
+    light.rgb+=c;
+    float bright=dot(c,vec3(.2126,.7152,.0722));
+    lean+=q/max(z,.15)*bright;
+    vec4 share=max(vec4(q.x,-q.x,q.y,-q.y),0.);
+    share*=share*(1.-z)/max(z,.15);
+    low+=share*bright;
+    lowShare+=share;
+  }
+  float mean=max(1e-6,dot(light.rgb,vec3(.2126,.7152,.0722)));
+  lean/=mean;
+  skimming=.25*low/max(lowShare,vec4(1e-4))*float(RAYS)/mean;
+  light=vec4(light.rgb*pi/float(RAYS),1.);
+  bent=vec4(clamp(lean,-1.,1.)*.5+.5,0.,1.);
+}
+#endif
+
+#ifdef SMOOTH
+uniform sampler2D source[MAPS];
+uniform float stride;
+in vec4 limits;
+layout(location=0) out vec4 a;
+layout(location=1) out vec4 b;
+#if MAPS > 2
+layout(location=2) out vec4 c;
+#endif
+#if MAPS > 3
+layout(location=3) out vec4 d;
+#endif
+void main() {
+  ivec2 here=ivec2(gl_FragCoord.xy), low=ivec2(limits.xy+.5), high=ivec2(limits.zw+.5)-1;
+  a=b=vec4(0.);
+  #if MAPS > 2
+    c=vec4(0.);
+  #endif
+  #if MAPS > 3
+    d=vec4(0.);
+  #endif
+  float total=0.;
+  for(int i=-2;i<=2;i++) for(int j=-2;j<=2;j++) {
+    ivec2 q=here+ivec2(i,j)*int(stride);
+    if(any(lessThan(q,low)) || any(greaterThan(q,high))) continue;
+    vec4 x=texelFetch(source[0],q,0);
+    float weight=exp(-SHARPNESS*float(i*i+j*j))*step(.001,x.a);
+    a+=x*weight;
+    b+=texelFetch(source[1],q,0)*weight;
+    #if MAPS > 2
+      c+=texelFetch(source[2],q,0)*weight;
+    #endif
+    #if MAPS > 3
+      d+=texelFetch(source[3],q,0)*weight;
+    #endif
+    total+=weight;
+  }
+  if(total>0.) {
+    a/=total;
+    b/=total;
+    #if MAPS > 2
+      c/=total;
+    #endif
+    #if MAPS > 3
+      d/=total;
+    #endif
+  }
+}
+#endif

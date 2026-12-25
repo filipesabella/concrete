@@ -1,10 +1,10 @@
-// The mould is world-aligned. Blend three projections in Unreal coordinates.
-vec3 outward=normalize(local.yxz), place=outward*radius;
-float pixel=max(length(dFdx(place)),length(dFdy(place)));
+// The scans are world-aligned. Blend three projections in Unreal coordinates.
+vec3 outward=normalize(local.yxz), mould=outward*radius;
+float pixel=max(length(dFdx(mould)),length(dFdy(mould)));
 float lot=fract(radius*.618);
 vec3 w=pow(abs(outward),vec3(6));
 w/=dot(w,vec3(1));
-vec3 p=place/230.+vec3(.13,.57,.31)+lot;
+vec3 p=mould/230.+vec3(.13,.57,.31)+lot;
 #define SIDES(tex) (texture2D(tex,p.yz).rgb*w.x + texture2D(tex,p.xz+.37).rgb*w.y + texture2D(tex,p.xy+.71).rgb*w.z)
 vec3 tint=SIDES(scan);
 vec3 surface=SIDES(surfaceMap);
@@ -13,7 +13,7 @@ vec2 bx=texture2D(bumpScan,p.yz).rg*2.-1.;
 vec2 by=texture2D(bumpScan,p.xz+.37).rg*2.-1.;
 vec2 bz=texture2D(bumpScan,p.xy+.71).rg*2.-1.;
 vec3 bump=(vec3(0,bx)*w.x+vec3(by.x,0,by.y)*w.y+vec3(bz,0)*w.z)*.5;
-#define CLOUDS(s,k) dot(w,vec3(field(place.yz/s+lot*9.,k),field(place.xz/s+lot*9.,k+40),field(place.xy/s+lot*9.,k+80)))
+#define CLOUDS(s,k) dot(w,vec3(field(mould.yz/s+lot*9.,k),field(mould.xz/s+lot*9.,k+40),field(mould.xy/s+lot*9.,k+80)))
 float broad=CLOUDS(150.,501), fine=CLOUDS(26.,509);
 #undef CLOUDS
 tint*=.78*(1.+(broad-.5)*.5+(fine-.5)*.22);
@@ -24,7 +24,7 @@ float polar=acos(clamp(outward.z,-1.,1.)), along=polar*radius;
 float horizontal=max(length(outward.xy),.001);
 vec2 radial=outward.xy/horizontal;
 float shown=max(.35,pixel);
-float joint=saturate(1.5-abs(place.z+(blobs(radial*14.,521)-.5)*.5)/shown)*.35/shown;
+float joint=saturate(1.5-abs(mould.z+(blobs(radial*14.,521)-.5)*.5)/shown)*.35/shown;
 tint*=(outward.z>0. ? 1.02 : .97)*(1.-.4*joint);
 float streak=blobs(radial*9.+along/400.,523)*.6+blobs(radial*23.,525)*.4;
 tint*=1.-.16*smoothstep(.45,.85,streak)*smoothstep(.35,1.3,polar)*(1.-smoothstep(1.9,2.9,polar));
@@ -60,5 +60,7 @@ if(dripping) {
 }
 tint*=mix(vec3(1),vec3(.6,.595,.585),wet);
 roughnessFactor=mix(rough*(1.-.25*wet),.05,film*(dripping ? 1. : .6));
-normal=mat3(viewMatrix)*normalize(outward+bump-outward*dot(outward,bump)).yxz;
-diffuseColor.rgb=tint*mix(.3,1.,surface.r*(1.-.6*joint));
+float occlusion=surface.r*(1.-.6*joint);
+vec3 castNormal=normalize(outward+bump-outward*dot(outward,bump)).yxz;
+normal=mat3(viewMatrix)*castNormal;
+diffuseColor.rgb=tint;

@@ -1,4 +1,4 @@
-import { middle, size } from './materials.ts'
+import { middle, size } from './units.ts'
 import { eyes, obstacles, walker } from './walker.ts'
 import type { Point, Scene } from './world.ts'
 

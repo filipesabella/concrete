@@ -93,7 +93,7 @@ async function start() {
     menu.hidden = true
     const renderShot = () => {
       const pose = shot ?? shots[0]
-      view.draw(pose, numeric('settle', 10, 3600), 1, engine.depth(body(pose)))
+      view.draw(pose, numeric('settle', 10, 3600), 10, engine.depth(body(pose)))
     }
     renderShot()
     window.addEventListener('resize', renderShot)

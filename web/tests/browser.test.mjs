@@ -72,7 +72,9 @@ test('offline walk, menus, sharing, rain and stair views', async (t) => {
   await open({ seed: 42, room: 6, via: '2.1.1.1', view: 1 })
   // View 4 looks into the stair from just beyond the jamb. Sample the
   // same wall near the opening and deeper in, clear of the landing lamp.
-  for (const [room, via] of [[6, '2.1.1.1'], [5, '2.1.1']]) {
+  // In Unreal the first stays about even (36 to 33) and the second fades
+  // (26 to 9). A slow machine's coarse light needs some slack.
+  for (const [room, via, fade] of [[6, '2.1.1.1', 0.9], [5, '2.1.1', 1.4]]) {
     await open({ seed: 42, room, via, view: 4 })
     const shot = await page.screenshot()
     const brightness = async (left) => {
@@ -86,7 +88,7 @@ test('offline walk, menus, sharing, rain and stair views', async (t) => {
     }
     const near = await brightness(20)
     const far = await brightness(175)
-    assert.ok(near > far + 10, `Room ${room} stair wall should fade from ${near} to ${far}`)
+    assert.ok(near > far * fade, `Room ${room} stair wall goes from ${near} to ${far}`)
   }
   await open({ seed: 42, room: 3, via: 2, view: 1 })
   assert.equal(await page.locator('canvas').getAttribute('data-room'), '3')

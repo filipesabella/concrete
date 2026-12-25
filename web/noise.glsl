@@ -1,15 +1,3 @@
-float dice(vec2 p) {
-  vec3 q = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
-  q += dot(q, q.yzx + 33.33);
-  return fract((q.x + q.y) * q.z);
-}
-float clouds(vec2 p) {
-  vec2 i = floor(p), f = fract(p);
-  f = f * f * (3. - 2. * f);
-  return mix(mix(dice(i), dice(i + vec2(1,0)), f.x),
-             mix(dice(i + vec2(0,1)), dice(i + 1.), f.x), f.y);
-}
-
 // Same lattice and salts as the source materials. The first 16-bit PCG
 // component determines each pour, stain and puddle in world space.
 float grain(vec2 cell, int salt) {
